@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.30.0';
+const APP_VERSION = '6.31.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1244,21 +1244,23 @@ const internalSignersFor = (req, prev, defaults) => {
   const pick = function (v) { return Array.isArray(v) && v.length ? v : null; };
   const saved = pick(r.sign_people), before = pick(prev);
   return INTERNAL_SIGN_ROLES.map(function (role, i) {
-    const d = i === 0 ? { name: r.created_by_name, position: r.created_by_position } : i === 3 ? { name: r.approved_by_name, position: '' } : {};
+    // v6.31 ผู้จ่าย (i=3) เว้นว่างเสมอ — ไม่ดึงจากผู้อนุมัติ/ใบก่อน · ใช้ชื่อที่บันทึกในใบเฉพาะที่พิมพ์เอง (manual)
+    if (i === 3) { const sv = saved && saved[3] && saved[3].manual ? saved[3] : {}; return { role: role, name: safeText(sv.name).slice(0, 120), position: safeText(sv.position).slice(0, 120), manual: !!sv.manual }; }
+    const d = i === 0 ? { name: r.created_by_name, position: r.created_by_position } : {};
     const b = before && before[i] ? before[i] : {};
     const fixed = i === 0 ? (D.requester || {}) : i === 1 ? (D.approver || {}) : {};
     const src = saved ? (saved[i] || {}) : safeText(fixed.name) ? { name: fixed.name, position: fixed.position } : { name: safeText(b.name) || safeText(d.name), position: safeText(b.position) || safeText(d.position) };
     return { role: role, name: safeText(src.name).slice(0, 120), position: safeText(src.position).slice(0, 120) };
   });
 };
-const sameSigners = (a, b) => JSON.stringify((a || []).map(function (x) { return [safeText(x && x.name), safeText(x && x.position)]; })) ===
-  JSON.stringify((b || []).map(function (x) { return [safeText(x && x.name), safeText(x && x.position)]; }));
-const signersForSave = (list) => (list || []).map(function (x, i) { return { role: INTERNAL_SIGN_ROLES[i], name: safeText(x && x.name).slice(0, 120), position: safeText(x && x.position).slice(0, 120) }; });
+const sameSigners = (a, b) => JSON.stringify((a || []).map(function (x) { return [safeText(x && x.name), safeText(x && x.position), !!(x && x.manual)]; })) ===
+  JSON.stringify((b || []).map(function (x) { return [safeText(x && x.name), safeText(x && x.position), !!(x && x.manual)]; }));
+const signersForSave = (list) => (list || []).map(function (x, i) { const o = { role: INTERNAL_SIGN_ROLES[i], name: safeText(x && x.name).slice(0, 120), position: safeText(x && x.position).slice(0, 120) }; if (i === 3) o.manual = !!(x && x.manual && (o.name || o.position)); return o; });
 // ช่องแก้ผู้ลงนาม (ใช้ในหน้าต่างพิมพ์ทั้ง internal.html และ app.html)
 const InternalSignersEditor = (props) => {
   const h = React.createElement;
   const list = props.value || [];
-  const set = function (i, key, v) { props.onChange(list.map(function (x, j) { return j === i ? Object.assign({}, x, { [key]: v }) : x; })); };
+  const set = function (i, key, v) { props.onChange(list.map(function (x, j) { return j === i ? Object.assign({}, x, { [key]: v }, i === 3 ? { manual: true } : {}) : x; })); };
   const cls = 'w-full p-2 border border-slate-300 rounded-lg text-sm';
   return h('div', { className: 'space-y-2' },
     h('div', { className: 'text-sm font-bold text-slate-600' }, 'ผู้ลงนามท้ายใบ ', h('span', { className: 'text-xs font-normal text-slate-400' }, '(จำไว้ในใบนี้ · วันที่เว้นว่างไว้เขียน)')),
@@ -1272,6 +1274,9 @@ const InternalSignersEditor = (props) => {
 
 // v6.7.1 รหัสเก่าที่ใช้หยิบของ (master_drugs.old_code) แสดงต่อท้ายในวงเล็บ เช่น 259(013) — แสดงผลอย่างเดียว
 const drugCodeLabel = (id, oldCode) => { const o = safeText(oldCode); return safeText(id) + (o && o !== safeText(id) ? '(' + o + ')' : ''); };
+// v6.31 ใบห้องยา: ยอดใช้/ยอดเหลือ เป็นหน่วยย่อยจำนวนเต็ม (ค่าเริ่มต้น) — ยอดใช้ปัดขึ้น ยอดเหลือปัดลง · ปิดได้ (localStorage rxfill_ph_subunit = '0')
+const phSubUnitPref = () => { try { return localStorage.getItem('rxfill_ph_subunit') !== '0'; } catch (e) { return true; } };
+const setPhSubUnitPref = (on) => { try { localStorage.setItem('rxfill_ph_subunit', on ? '1' : '0'); } catch (e) {} };
 const buildInternalReqFormHtml = (opts) => {
   const req = opts.req || {};
   const isPharmacy = req.kind === 'pharmacy';
@@ -1325,8 +1330,10 @@ const buildInternalReqFormHtml = (opts) => {
       const disp = toNonNegativeNumber(it.dispenseQty != null ? it.dispenseQty : req0);
       if (isPharmacy) {
         // v6.20 ยอดใช้ปัดขึ้นเป็นจำนวนเต็ม · ยอดเหลือปัดเป็นจำนวนเต็ม (กันทศนิยมยาวดันคอลัมน์)
-        const onHand = Math.max(0, Math.round(toNonNegativeNumber(it.onHand)));
+        const subU = opts.subUnit != null ? !!opts.subUnit : phSubUnitPref();
+        const onHand = Math.max(0, subU ? Math.floor(toNonNegativeNumber(it.onHand) + 1e-9) : Math.round(toNonNegativeNumber(it.onHand)));
         const usage = Math.ceil(toNonNegativeNumber(it.usage) - 1e-9);
+        const qU = function (v) { return subU ? String(v) : qty(v, pack); };
         // รายการเพิ่มเอง (เช่น เวชภัณฑ์มิใช่ยา) ไม่มียอดจาก HOSxP — ช่องที่เป็น 0 เว้นว่างไว้เขียนเอง
         const man = it.source === 'manual';
         const z = function (v, s) { return man && !(toNonNegativeNumber(v) > 0) ? '' : s; };
@@ -1339,10 +1346,10 @@ const buildInternalReqFormHtml = (opts) => {
           '<td class="name">' + esc(it.name) + (it.admin_added ? ' <span style="font-size:7pt;border:0.5pt solid #555;padding:0 2px">แอดมินเพิ่ม</span>' : '') + '</td>' +
           '<td class="c muted">' + esc(it.unit) + '</td>' +
           '<td class="c">' + pack + '</td>' +
-          '<td class="c">' + z(usage, qty(usage, pack)) + '</td>' +
-          '<td class="c blue">' + z(onHand, qty(onHand, pack)) + '</td>' +
+          '<td class="c">' + z(usage, qU(usage)) + '</td>' +
+          '<td class="c blue">' + z(onHand, qU(onHand)) + '</td>' +
           '<td class="c tgt">' + tgt + '</td>' +
-          '<td class="c b">' + (blank ? '' : dash(disp, qty(disp, pack))) + '</td>' +
+          '<td class="c b blue">' + (blank ? '' : dash(disp, qty(disp, pack))) + '</td>' +
           '<td class="r">' + money(it.price) + '</td>' +
           '<td class="r b">' + (blank ? '' : dash(disp, money(valueOf(it)))) + '</td>' +
           '<td class="c b">' + stockAfterHtml(it, pack) + '</td>' + // คงเหลือคลัง: คลังใหญ่รวมทุก lot หลังหยิบ · ไม่มีข้อมูล lot = เว้นให้เขียน
@@ -1403,10 +1410,12 @@ const buildInternalReqFormHtml = (opts) => {
     '.blankrow td{height:22px}' +
     // v6.22 ลายน้ำแนวทแยง "พิมพ์เมื่อ" ทุกหน้า (ใบหน่วยงาน) — ใบที่พิมพ์แล้วล็อกยอด
     '.wm{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) rotate(-35deg);font-size:44px;font-weight:700;line-height:1.25;color:rgba(0,0,0,0.075);text-align:center;white-space:nowrap;z-index:9;pointer-events:none;-webkit-print-color-adjust:exact;print-color-adjust:exact}.wm small{display:block;font-size:20px}' +
+    // v6.31 ลายน้ำแสดงเฉพาะบนจอ ไม่พิมพ์ลงกระดาษ (มี "พิมพ์เมื่อ" มุมล่างแล้ว)
+    '@media print{.wm{display:none!important}}' +
     // v6.20 ใบห้องยา: ความกว้างคอลัมน์ตายตัว (ไม่ให้ตัวเลขยาวดันคอลัมน์) · Lot ใช้ตัวอักษรแคบ
     '.items.ph{table-layout:fixed;font-size:10px}.items.ph th,.items.ph td{padding:2px 3px;overflow-wrap:anywhere}.items.ph th{font-size:9.5px}' +
     ".items.ph td.lotcell{font-family:'Roboto Condensed','Arial Narrow',Sarabun,sans-serif;font-size:9px;line-height:1.2;color:#1e3a8a}.lp{white-space:nowrap}" +
-    '.items.ph td.muted{font-size:9px}.items.ph td.code{font-size:8.5px;overflow-wrap:normal;word-break:break-all}' +
+    '.items.ph td.muted{font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:clip;overflow-wrap:normal}.items.ph tr>td:first-child,.items.ph tr>th:first-child{white-space:nowrap;overflow-wrap:normal}.items.ph td.code{font-size:8.5px;overflow-wrap:normal;word-break:break-all}' +
     // v6.6.5 กลุ่มตำแหน่งเดียวกัน: จุดไข่ปลาเล็ก 0.1pt
     '.items tr.ldt td{border-top:0.1pt dotted #444}.items tr.ldb td{border-bottom:0.1pt dotted #444}' +
     '</style></head><body>' +
@@ -1418,8 +1427,8 @@ const buildInternalReqFormHtml = (opts) => {
     '<table class="items' + (isPharmacy ? ' ph' : '') + '"><thead><tr>' +
     (isPharmacy
       // v6.20 สัดส่วนตามความยาวข้อมูล: ชื่อยา = ส่วนที่เหลือ (~24%) · Lot ที่จ่าย กว้างสุดในกลุ่มตัวเลข
-      ? '<th style="width:3.5%">ที่</th><th>ชื่อยา/เวชภัณฑ์</th><th style="width:5.5%">หน่วย</th><th style="width:4.5%">บรรจุ</th>' +
-        '<th style="width:5.5%">ยอดใช้</th><th style="width:5.5%">ยอด<br>เหลือ</th><th class="tgt" style="width:5.5%">Target<br>Stock</th><th style="width:6%">จำนวน<br>จ่าย</th>' +
+      ? '<th style="width:4.5%">ที่</th><th>ชื่อยา/เวชภัณฑ์</th><th style="width:5.5%">หน่วย</th><th style="width:4.5%">บรรจุ</th>' +
+        '<th style="width:5%">ยอดใช้</th><th style="width:5%">ยอด<br>เหลือ</th><th class="tgt" style="width:5.5%">Target<br>Stock</th><th style="width:6%">จำนวน<br>จ่าย</th>' +
         '<th style="width:6.5%">ราคา/<br>หน่วย</th><th style="width:7.5%">มูลค่า<br>(บาท)</th><th style="width:6%">คงเหลือ<br>คลัง</th><th style="width:14.5%">Lot ที่จ่าย [จำนวน]</th><th style="width:5.5%">รหัส</th>'
       : '<th style="width:4%">ที่</th><th>รายการ</th><th style="width:7%">หน่วย</th><th style="width:6%">บรรจุ</th>' +
         '<th style="width:8%">จำนวน<br>เบิก</th><th style="width:8%">จำนวน<br>จ่าย</th><th style="width:8%">ราคา/<br>หน่วย</th><th style="width:9%">มูลค่า<br>(บาท)</th>' +
@@ -1635,6 +1644,10 @@ const roundsFor = (rounds, scope, fiscalYear) => (rounds || [])
   .filter(function (r) { return roundAppliesTo(r, scope) && (!fiscalYear || Number(r.fiscal_year) === Number(fiscalYear)); })
   .sort(function (a, b) { return String(a.round_date).localeCompare(String(b.round_date)) || Number(a.round_no) - Number(b.round_no); });
 const roundLabel = (r) => r ? ('รอบที่ ' + r.round_no + '/' + r.fiscal_year + ' · ' + thaiDateLong(r.round_date)) : '';
+// v6.31 ห้องยา: ตั้งแต่ 1 ม.ค. 2027 (2570) เบิกสัปดาห์ถัดจากรอบฝ่าย (+7 วัน) · เลขรอบนับต่อเหมือนเดิม
+const PHARM_ROUND_SHIFT_FROM = '2027-01-01', PHARM_ROUND_SHIFT_DAYS = 7;
+const pharmacyRoundDate = (ymd) => (ymd && String(ymd) >= PHARM_ROUND_SHIFT_FROM) ? addDaysYmd(ymd, PHARM_ROUND_SHIFT_DAYS) : ymd;
+const pharmacyRounds = (list) => (list || []).map(function (r) { const d = pharmacyRoundDate(r.round_date); return d === r.round_date ? r : Object.assign({}, r, { round_date: d, base_round_date: r.round_date }); });
 const roundFormNo = (r) => r ? (r.round_no + '/' + r.fiscal_year) : '';
 // รอบที่ควรเลือกเป็นค่าเริ่มต้น: รอบแรกที่วันที่ยังไม่ผ่าน (หรือรอบล่าสุดถ้าผ่านหมดแล้ว)
 const pickDefaultRound = (list, todayYmd) => {

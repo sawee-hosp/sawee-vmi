@@ -25,15 +25,15 @@ fs.writeFileSync(path.join(DIR,'seed.js'),'window.__SEED='+JSON.stringify({user:
   check('refresh: invs_lots only for dispensed drugs', call && JSON.stringify(call.drug_ids)==='["D003"]', JSON.stringify(call&&call.drug_ids));
   await p.click('#form-print-go'); await p.waitForTimeout(1200);
   let html=await ifr();
-  check('print: fresh lots (NEW1 60 + NEW2 40) · คงเหลือคลัง 200 · qty 100 unchanged', html.includes('<span class="lp">NEW1 [60]</span> <span class="lp">NEW2 [40]</span>') && html.includes('<td class="c b">200</td>') && !html.includes('OLD') && /<td class="c b">100<\/td>/.test(html), html.length+'');
+  check('print: fresh lots (NEW1 60 + NEW2 40) · คงเหลือคลัง 200 · qty 100 unchanged', html.includes('<span class="lp">NEW1 [60]</span> <span class="lp">NEW2 [40]</span>') && html.includes('<td class="c b">200</td>') && !html.includes('OLD') && /<td class="c b blue">100<\/td>/.test(html), html.length+'');
   const h2=await p.evaluate(()=>buildInternalReqFormHtml({ req:{kind:'pharmacy',dept_name:'ห้องยา',items:[{drugId:'D001',name:'Paracetamol 500 mg tab',unit:'เม็ด',packSize:1,price:1,type:'1',usage:12,onHand:5,targetQty:0,requestQty:0,dispenseQty:0,source:'usage'}]}, formNo:'1', formDate:'2026-11-10', includeUsed:true }));
-  check('not dispensed row: "-" for target/qty/value', /<td class="c tgt">-<\/td><td class="c b">-<\/td><td class="r">1\.00<\/td><td class="r b">-<\/td>/.test(h2));
+  check('not dispensed row: "-" for target/qty/value', /<td class="c tgt">-<\/td><td class="c b blue">-<\/td><td class="r">1\.00<\/td><td class="r b">-<\/td>/.test(h2));
   const saved=await p.evaluate(()=>window.__STORE.internal_requisitions.get('PR1').items[0].lotPlan[0].lot_no);
   check('refresh does not change saved req', saved==='OLD', saved);
   await p.click('text=ใบเบิกของฉัน'); await p.waitForTimeout(300); await p.click('text=mr-691110-01'); await p.waitForTimeout(400); await p.click('#req-print-main'); await p.waitForTimeout(300);
   await p.check('#print-no-lots'); await p.click('#form-print-go'); await p.waitForTimeout(1200);
   html=await ifr();
-  check('no-lots: qty kept, lot/stock blank', /<td class="c b">100<\/td>/.test(html) && !html.includes('class="lp"') && html.includes('<td class="c b"></td><td class="lotcell"></td>'));
+  check('no-lots: qty kept, lot/stock blank', /<td class="c b blue">100<\/td>/.test(html) && !html.includes('class="lp"') && html.includes('<td class="c b"></td><td class="lotcell"></td>'));
   check('no errors', !errs.length, errs.join(' | '));
   console.log(res.join('\n')); await b.close();
 })().catch(e=>{console.error('HARNESS',e.message); console.log(res.join('\n')); process.exit(1);});

@@ -54,11 +54,11 @@
   <div id="root"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.30.0"></script>
+  <script src="shared.js?v=6.31.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.30.0';
+      var need = '6.31.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -408,6 +408,7 @@
     });
     const PrintLotsControls = ({ ctx, items, lots, setLots, at, setAt, noLots, setNoLots }) => {
       const [busy, setBusy] = useState(false);
+      const [subU, setSubU] = useState(() => phSubUnitPref());
       const refresh = async () => {
         setBusy(true);
         try { setLots(await fetchPrintLots(ctx, items)); setAt(new Date()); setNoLots(false); ctx.showToast('ดึงคงคลัง lot INVS ล่าสุดแล้ว — จำนวนเบิกคงเดิม'); }
@@ -422,6 +423,8 @@
           </div>
           <label className="flex items-start gap-2 font-bold text-slate-700 cursor-pointer"><input id="print-no-lots" type="checkbox" checked={noLots} onChange={e => setNoLots(e.target.checked)} className="w-4 h-4 mt-0.5 accent-indigo-600" />
             <span>ไม่ใส่ Lot และคงเหลือคลัง (พิมพ์เฉพาะยอดเบิก — เว้นช่องให้เขียนเอง เผื่อข้อมูล INVS ไม่ตรง)</span></label>
+          <label className="flex items-start gap-2 font-bold text-slate-700 cursor-pointer"><input id="print-subunit" type="checkbox" checked={subU} onChange={e => { setSubU(e.target.checked); setPhSubUnitPref(e.target.checked); }} className="w-4 h-4 mt-0.5 accent-indigo-600" />
+            <span>ยอดใช้ / ยอดเหลือ เป็นหน่วยย่อยจำนวนเต็ม (ไม่มีวงเล็บ · ยอดใช้ปัดขึ้น ยอดเหลือปัดลง)</span></label>
         </div>
       );
     };
@@ -2908,7 +2911,7 @@ ORDER BY d.name`;
         drugs: masters.drugs, drugById, unitName: (d) => d ? (unitById.get(String(d.unit_id))?.unit_name || d.unit_id || '') : '',
         showToast, setConfirmDialog, reload: () => reload(), reloadMasters, drugTypes,
         signersCfg, signerDefaults: signerDefaultsFor(dept, signersCfg),
-        rounds: roundsFor(masters.rounds, 'internal'),
+        rounds: kind === 'pharmacy' ? pharmacyRounds(roundsFor(masters.rounds, 'internal')) : roundsFor(masters.rounds, 'internal'),
         pharmLots, pharmMeta: new Map(pharmMetaList.filter(m => m.initialized !== false).map(m => [String(m.drug_id), m])),
         pharmLotsByDrug: pharmLots.reduce((m, l) => { const k = String(l.drug_id); if (!m.has(k)) m.set(k, []); m.get(k).push(l); return m; }, new Map())
       };

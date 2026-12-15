@@ -32,7 +32,7 @@ fs.writeFileSync(path.join(DIR,'seed.js'),'window.__SEED='+JSON.stringify({user:
   check('refresh button shows time', /คงคลัง lot INVS ล่าสุด ?\(10:0\d\)/.test(await p.innerText('#lots-refresh')));
   // ใบพิมพ์ห้องยา
   const html=await p.evaluate(()=>buildInternalReqFormHtml({ req:{kind:'pharmacy',dept_name:'ห้องยา OPD',items:[{drugId:'D003',name:'Ibuprofen 400 mg tab',unit:'เม็ด',packSize:1,price:10.123456,type:'1',usage:37.0555556,onHand:12.4,targetQty:50,dispenseQty:50,requestQty:50,lotStockAfter:200,lotPlan:[{lot_no:'26123035',expiry:'20270101',qty:40},{lot_no:'48NVSFSD',expiry:'20280101',qty:10}]}]}, formNo:'1/2570', formDate:'2026-11-05', deptName:'ห้องยา OPD' }));
-  check('print: usage ceil 38 · onHand 12 · price 10.12', html.includes('<td class="c">38</td>') && html.includes('<td class="c blue">12</td>') && html.includes('<td class="r">10.12</td>'));
+  check('print: usage ceil 38 · onHand 12 · price 10.12', html.includes('<td class="c">38</td>') && html.includes('<td class="c">12</td>') && html.includes('<td class="r">10.12</td>'));
   check('print: คงเหลือคลัง + Lot ที่จ่าย columns', html.includes('คงเหลือ<br>คลัง') && html.includes('Lot ที่จ่าย [จำนวน]') && html.includes('<td class="c b">200</td><td class="lotcell"><span class="lp">26123035 [40]</span> <span class="lp">48NVSFSD [10]</span></td>'));
   check('print: fixed layout widths', html.includes('class="items ph"') && html.includes('table-layout:fixed') && html.includes('Roboto+Condensed'));
   check('no errors', !errs.length, errs.join(' | '));

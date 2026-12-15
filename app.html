@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.31.0"></script>
+  <script src="shared.js?v=6.32.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.31.0';
+      var need = '6.32.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -7888,7 +7888,6 @@ const AdminConfigView = ({ ctx }) => {
 
       const TypeManager = () => {
          const types = ctx.appDb.drugTypes || DEFAULT_DRUG_TYPES;
-
          const deleteType = async (typeId) => {
              try {
                  await db.collection('config').doc('drug_types').update({
@@ -7915,6 +7914,7 @@ const AdminConfigView = ({ ctx }) => {
                  onEdit={r => setEditTarget({ col: 'master_drug_types', data: {type_id: r.id, type_name: r.name}, isNew: false })}
                  onDelete={r => ctx.setConfirmDialog({title:'ยืนยันลบข้อมูล', message:`คุณต้องการลบหมวดหมู่ ${r.name} ใช่หรือไม่?`, onConfirm: ()=>deleteType(r.id), iconColor:'text-red-500', confirmBtnClass:'bg-red-500 hover:bg-red-600'})}
                  emptyText="ไม่มีหมวดหมู่ยา" />
+               <TypeOrderBox ctx={ctx} types={types} />
             </div>
          );
       };
@@ -12151,11 +12151,41 @@ const AdminConfigView = ({ ctx }) => {
     );
 
     // ===== App Component (app.html — requires auth, redirects to index.html if not logged in) =====
+    // v6.32 จัดลำดับหมวดในใบพิมพ์ห้องยา/หน่วยงาน
+    const TypeOrderBox = ({ ctx, types }) => {
+         // v6.32 ลำดับหมวดในใบพิมพ์หน่วยงาน/ห้องยา (config/type_order)
+         const [order, setOrder] = useState(null), [savingOrder, setSavingOrder] = useState(false);
+         useEffect(() => { loadTypeOrder().then(o => setOrder(Object.keys(types).sort((a, b) => { const x = (o || []).map(String); const ia = x.indexOf(a), ib = x.indexOf(b); return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib) || Number(a) - Number(b); }))); }, [Object.keys(types).join(',')]);
+         const moveType = (i, d) => setOrder(o => { const a = o.slice(); const j = i + d; if (j < 0 || j >= a.length) return o; [a[i], a[j]] = [a[j], a[i]]; return a; });
+         const saveOrder = async () => {
+           setSavingOrder(true);
+           try { await db.collection('config').doc('type_order').set({ order, updated_at: firebase.firestore.FieldValue.serverTimestamp() }); setTypeOrder(order); await writeAuditLog(ctx.currentUser, 'ADMIN_SAVE', 'config', 'type_order', { order }); ctx.showToast('บันทึกลำดับหมวดแล้ว'); }
+           catch (e) { ctx.showToast(e.message, 'error'); } finally { setSavingOrder(false); }
+         };
+
+      return (
+               <div id="type-order-box" className="mt-6 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="flex justify-between items-center mb-2">
+                     <div><div className="font-bold text-slate-800">ลำดับหมวดในใบเบิก (ใบพิมพ์ห้องยา/หน่วยงาน)</div><div className="text-xs text-slate-500">กดลูกศรเลื่อน แล้วกดบันทึก — หมวดบนสุดพิมพ์ก่อน</div></div>
+                     <button id="type-order-save" onClick={saveOrder} disabled={!order || savingOrder} className="bg-indigo-600 text-white px-4 py-2 rounded-lg font-bold disabled:opacity-40">{savingOrder ? 'กำลังบันทึก...' : 'บันทึกลำดับ'}</button>
+                  </div>
+                  {(order || []).map((k, i) => (
+                    <div key={k} className="type-order-row flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-3 py-1.5 mb-1">
+                      <span className="w-6 text-slate-400 font-mono">{i + 1}</span>
+                      <span className="flex-1 font-bold text-slate-700">{types[k]} <span className="text-xs text-slate-400 font-mono">({k})</span></span>
+                      <button className="type-up px-2 text-slate-600 disabled:opacity-20" disabled={i === 0} onClick={() => moveType(i, -1)}><i className="fa-solid fa-arrow-up"></i></button>
+                      <button className="type-down px-2 text-slate-600 disabled:opacity-20" disabled={i === order.length - 1} onClick={() => moveType(i, 1)}><i className="fa-solid fa-arrow-down"></i></button>
+                    </div>))}
+               </div>
+      );
+    };
+
     const App = () => {
       const [currentView, setCurrentView] = useState('dashboard');
       const [toast, setToast] = useState(null);
       const [confirmDialog, setConfirmDialog] = useState(null);
       const [currentUser, setCurrentUser] = useState(null);
+      useEffect(() => { if (currentUser) loadTypeOrder(); }, [currentUser]);
       const [appDb, setAppDb] = useState({
         drugs: [], hospitals: [], units: [], parLevels: [],
         balances: [], requisitions: [], usersList: [],

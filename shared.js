@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.31.0';
+const APP_VERSION = '6.32.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1274,6 +1274,15 @@ const InternalSignersEditor = (props) => {
 
 // v6.7.1 รหัสเก่าที่ใช้หยิบของ (master_drugs.old_code) แสดงต่อท้ายในวงเล็บ เช่น 259(013) — แสดงผลอย่างเดียว
 const drugCodeLabel = (id, oldCode) => { const o = safeText(oldCode); return safeText(id) + (o && o !== safeText(id) ? '(' + o + ')' : ''); };
+// v6.32 ลำดับหมวดในใบพิมพ์หน่วยงาน/ห้องยา — config/type_order {order:[type_id...]} (แอดมินจัดในหน้าหมวดหมู่ยา) · ไม่อยู่ในรายการ = ต่อท้ายตามเลข
+let RX_TYPE_ORDER = [];
+const setTypeOrder = (arr) => { RX_TYPE_ORDER = Array.isArray(arr) ? arr.map(String) : []; };
+const compareTypeKeys = (a, b) => {
+  const ia = RX_TYPE_ORDER.indexOf(String(a)), ib = RX_TYPE_ORDER.indexOf(String(b));
+  if (ia >= 0 && ib >= 0) return ia - ib; if (ia >= 0) return -1; if (ib >= 0) return 1;
+  return Number(a) - Number(b) || String(a).localeCompare(String(b));
+};
+const loadTypeOrder = () => { try { return db.collection('config').doc('type_order').get().then(function (sn) { setTypeOrder(sn.exists ? (sn.data() || {}).order : []); return RX_TYPE_ORDER; }).catch(function () { return RX_TYPE_ORDER; }); } catch (e) { return Promise.resolve(RX_TYPE_ORDER); } };
 // v6.31 ใบห้องยา: ยอดใช้/ยอดเหลือ เป็นหน่วยย่อยจำนวนเต็ม (ค่าเริ่มต้น) — ยอดใช้ปัดขึ้น ยอดเหลือปัดลง · ปิดได้ (localStorage rxfill_ph_subunit = '0')
 const phSubUnitPref = () => { try { return localStorage.getItem('rxfill_ph_subunit') !== '0'; } catch (e) { return true; } };
 const setPhSubUnitPref = (on) => { try { localStorage.setItem('rxfill_ph_subunit', on ? '1' : '0'); } catch (e) {} };
@@ -1292,7 +1301,7 @@ const buildInternalReqFormHtml = (opts) => {
   const groups = {};
   items.forEach(function (it) { const k = safeText(it.type, '1') || '1'; (groups[k] = groups[k] || []).push(it); });
   const byLoc = function (a, b) { return compareByLocation(locOf(a.drugId), a.name, locOf(b.drugId), b.name); };
-  const typeKeys = Object.keys(groups).sort(function (a, b) { return Number(a) - Number(b); });
+  const typeKeys = Object.keys(groups).sort(compareTypeKeys);
   // v6.5 ห้องยา: คอลัมน์แบบใบเบิก รพ.สต. — ยอดใช้ · คงเหลือ(น้ำเงิน) · Target Stock(เทา) · จำนวนจ่าย(หนา)
   // opts.blankQty = เว้นช่องจำนวนจ่าย/มูลค่า/คงเหลือหลังเบิก ไว้เขียนเอง
   const blank = !!opts.blankQty;
@@ -1331,8 +1340,9 @@ const buildInternalReqFormHtml = (opts) => {
       if (isPharmacy) {
         // v6.20 ยอดใช้ปัดขึ้นเป็นจำนวนเต็ม · ยอดเหลือปัดเป็นจำนวนเต็ม (กันทศนิยมยาวดันคอลัมน์)
         const subU = opts.subUnit != null ? !!opts.subUnit : phSubUnitPref();
-        const onHand = Math.max(0, subU ? Math.floor(toNonNegativeNumber(it.onHand) + 1e-9) : Math.round(toNonNegativeNumber(it.onHand)));
-        const usage = Math.ceil(toNonNegativeNumber(it.usage) - 1e-9);
+        // v6.32 ตัวเลือก = หน่วยเต็ม (จำนวนแพ็ก) จำนวนเต็ม: ยอดใช้ปัดขึ้น ยอดเหลือปัดลง · ปิด = แบบเดิม 3(25)
+        const onHand = subU ? Math.max(0, Math.floor(toNonNegativeNumber(it.onHand) / pack + 1e-9)) : Math.max(0, Math.round(toNonNegativeNumber(it.onHand)));
+        const usage = subU ? Math.ceil(toNonNegativeNumber(it.usage) / pack - 1e-9) : Math.ceil(toNonNegativeNumber(it.usage) - 1e-9);
         const qU = function (v) { return subU ? String(v) : qty(v, pack); };
         // รายการเพิ่มเอง (เช่น เวชภัณฑ์มิใช่ยา) ไม่มียอดจาก HOSxP — ช่องที่เป็น 0 เว้นว่างไว้เขียนเอง
         const man = it.source === 'manual';
@@ -1347,7 +1357,7 @@ const buildInternalReqFormHtml = (opts) => {
           '<td class="c muted">' + esc(it.unit) + '</td>' +
           '<td class="c">' + pack + '</td>' +
           '<td class="c">' + z(usage, qU(usage)) + '</td>' +
-          '<td class="c blue">' + z(onHand, qU(onHand)) + '</td>' +
+          '<td class="c">' + z(onHand, qU(onHand)) + '</td>' +
           '<td class="c tgt">' + tgt + '</td>' +
           '<td class="c b blue">' + (blank ? '' : dash(disp, qty(disp, pack))) + '</td>' +
           '<td class="r">' + money(it.price) + '</td>' +
@@ -1413,8 +1423,8 @@ const buildInternalReqFormHtml = (opts) => {
     // v6.31 ลายน้ำแสดงเฉพาะบนจอ ไม่พิมพ์ลงกระดาษ (มี "พิมพ์เมื่อ" มุมล่างแล้ว)
     '@media print{.wm{display:none!important}}' +
     // v6.20 ใบห้องยา: ความกว้างคอลัมน์ตายตัว (ไม่ให้ตัวเลขยาวดันคอลัมน์) · Lot ใช้ตัวอักษรแคบ
-    '.items.ph{table-layout:fixed;font-size:10px}.items.ph th,.items.ph td{padding:2px 3px;overflow-wrap:anywhere}.items.ph th{font-size:9.5px}' +
-    ".items.ph td.lotcell{font-family:'Roboto Condensed','Arial Narrow',Sarabun,sans-serif;font-size:9px;line-height:1.2;color:#1e3a8a}.lp{white-space:nowrap}" +
+    '.items .grp td{background:#e6e6e6;font-size:12.5px;padding-top:3px;padding-bottom:3px;-webkit-print-color-adjust:exact;print-color-adjust:exact}.items.ph{table-layout:fixed;font-size:10px}.items.ph th,.items.ph td{padding:2px 3px;overflow-wrap:anywhere}.items.ph th{font-size:9.5px}' +
+    ".items.ph td.lotcell{font-family:'Roboto Condensed','Arial Narrow',Sarabun,sans-serif;font-size:9px;line-height:1.2;color:#000}.lp{white-space:nowrap}" +
     '.items.ph td.muted{font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:clip;overflow-wrap:normal}.items.ph tr>td:first-child,.items.ph tr>th:first-child{white-space:nowrap;overflow-wrap:normal}.items.ph td.code{font-size:8.5px;overflow-wrap:normal;word-break:break-all}' +
     // v6.6.5 กลุ่มตำแหน่งเดียวกัน: จุดไข่ปลาเล็ก 0.1pt
     '.items tr.ldt td{border-top:0.1pt dotted #444}.items tr.ldb td{border-bottom:0.1pt dotted #444}' +

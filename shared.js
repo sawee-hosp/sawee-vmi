@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.33.0';
+const APP_VERSION = '6.34.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1470,12 +1470,70 @@ const buildInternalReqFormHtml = (opts) => {
 // ─── v6.7 ใบส่งคืนยา/เวชภัณฑ์ (แบบฟอร์มทางการ หน้าตาเดียวกับใบเบิก) ───
 // doc: stock_returns { id, hospital_name, created_by, created_by_position, created_at, return_date, note, items:[{drugId,name,unit,packSize,price,lotNo,expiryDate,returnQty,reason,manual}] }
 const RETURN_REASONS = { expired: 'หมดอายุ', near_expiry: 'ใกล้หมดอายุ', damaged: 'ชำรุด/เสื่อมสภาพ', overstock: 'เกินความต้องการ', other: 'อื่น ๆ' };
+// ─── v6.34 รับคืนยา (เฟส 2): สถานะ · ผลตรวจรับรายบรรทัด · ยอดที่ตัดออกจากคลัง รพ.สต. (stock_out) ต่อบรรทัด ───
+const RETURN_STATUS = { Submitted: 'ส่งคืนแล้ว รอรับ', Received: 'รับครบ', Partial: 'รับไม่ครบ', Rejected: 'ไม่รับ', Cancelled: 'ยกเลิก', Completed: 'รับแล้ว (ระบบเดิม)' };
+const RETURN_FINAL = ['Received', 'Partial', 'Rejected'];
+const RETURN_CONDITIONS = { good: 'สภาพดี', expired: 'หมดอายุ', near_expiry: 'ใกล้หมดอายุ', damaged: 'ชำรุด/แตก', label: 'ฉลากไม่ชัด', other: 'อื่น ๆ' };
+const RETURN_DISPOSITIONS = { stock: 'เข้าคลัง', quarantine: 'กักไว้', destroy: 'ทำลาย', transfer: 'โอนต่อ' };
+const RETURN_SHORTFALL = { restore: 'ของยังอยู่ที่ รพ.สต. → คืนยอดให้', lost: 'สูญหาย/เสียหายระหว่างส่ง → ไม่คืนยอด' };
+// บรรทัดที่ผูกกับ lot ในระบบ (ตัด/คืนสต๊อก รพ.สต.) = รายการปกติ หรือรายการเพิ่มเองที่แอดมินจับคู่ lot แล้ว
+const returnLineLinked = (it) => !!it && !!it.lotDocId && (!it.manual || it.manual_mode === 'match');
+const returnShortfallOf = (it) => Math.max(0, toNonNegativeNumber(it.returnQty) - toNonNegativeNumber(it.received_qty));
+// ยอดที่ควรถูกตัดออกจาก lot ของ รพ.สต. ตามสถานะใบ
+const returnLineTarget = (it, status) => {
+  if (!returnLineLinked(it)) return 0;
+  const q = toNonNegativeNumber(it.returnQty);
+  if (status === 'Submitted') return q;
+  if (RETURN_FINAL.includes(status)) return q - (it.shortfall_action === 'lost' ? 0 : returnShortfallOf(it));
+  return 0; // Cancelled
+};
+// สถานะจากผลตรวจรับ: รับครบทุกบรรทัด = Received · ไม่รับเลย = Rejected · อื่น ๆ = Partial
+const returnStatusFromLines = (items) => {
+  const act = (items || []).filter(it => toNonNegativeNumber(it.returnQty) > 0);
+  const rec = act.reduce((s, it) => s + toNonNegativeNumber(it.received_qty), 0);
+  if (act.length && act.every(it => returnShortfallOf(it) <= 1e-9)) return 'Received';
+  return rec <= 1e-9 ? 'Rejected' : 'Partial';
+};
+const returnLineValue = (it, qty) => (toNonNegativeNumber(qty) / safePackSize(it.packSize)) * toNonNegativeNumber(it.price);
+// ตรวจผลตรวจรับก่อนบันทึก → [ข้อความผิดพลาด]
+const returnReceiveErrors = (items) => {
+  const errs = [];
+  (items || []).forEach(it => {
+    const q = toNonNegativeNumber(it.returnQty); if (q <= 0) return;
+    const r = toNonNegativeNumber(it.received_qty);
+    if (r > q + 1e-9) errs.push(it.name + ' Lot ' + (it.lotNo || '-') + ': รับจริงเกินจำนวนส่ง');
+    if (r < q - 1e-9 && returnLineLinked(it) && !it.shortfall_action) errs.push(it.name + ': รับไม่ครบ — เลือกการจัดการส่วนที่ขาด');
+    if (r < q - 1e-9 && it.shortfall_action === 'lost' && !safeText(it.shortfall_reason)) errs.push(it.name + ': สูญหาย/เสียหาย — ต้องระบุเหตุผล');
+    if (it.manual && it.manual_mode !== 'match' && it.manual_mode !== 'none') errs.push(it.name + ' (เพิ่มเอง): เลือกจับคู่ Lot หรือ "ไม่กระทบสต็อก"');
+    if (it.manual && it.manual_mode === 'match' && !it.lotDocId) errs.push(it.name + ' (เพิ่มเอง): ยังไม่ได้เลือก Lot');
+  });
+  return errs;
+};
 const daysToExpiry = (raw) => {
   const v = String(raw == null ? '' : raw).replace(/-/g, '');
   if (!/^\d{8}$/.test(v)) return null;
   const d = new Date(Number(v.slice(0, 4)), Number(v.slice(4, 6)) - 1, Number(v.slice(6, 8)));
   const t = new Date(); t.setHours(0, 0, 0, 0);
   return Math.round((d - t) / 86400000);
+};
+// v6.34 ส่วนผลตรวจรับท้ายใบคืนยา (เฉพาะใบที่ตรวจรับแล้ว) — ใบเดิมที่ยังไม่ตรวจรับพิมพ์เหมือนเดิม
+const returnReceiptHtml = (doc, esc, money, expTh) => {
+  if (!RETURN_FINAL.includes(doc.status) && doc.status !== 'Cancelled') return '';
+  if (doc.status === 'Cancelled') return '<div class="to" style="margin-top:8px;color:#a33"><b>สถานะ: ยกเลิก</b>' + (doc.cancel_reason ? ' — ' + esc(doc.cancel_reason) : '') + '</div>';
+  const items = (doc.items || []).filter(function (it) { return toNonNegativeNumber(it.returnQty) > 0; });
+  let rec = 0;
+  const rows = items.map(function (it, i) {
+    const pack = safePackSize(it.packSize); const r = toNonNegativeNumber(it.received_qty); rec += returnLineValue(it, r);
+    const sf = returnShortfallOf(it);
+    return '<tr><td class="c">' + (i + 1) + '</td><td class="name">' + esc(it.name) + '</td><td class="c">' + esc(it.lotNo || '-') + '</td>' +
+      '<td class="c">' + formatQty(toNonNegativeNumber(it.returnQty), pack) + '</td><td class="c b">' + formatQty(r, pack) + '</td>' +
+      '<td class="c">' + esc(RETURN_CONDITIONS[it.condition] || '') + '</td><td class="c">' + esc(r > 0 ? (RETURN_DISPOSITIONS[it.disposition] || '') : '') + '</td>' +
+      '<td>' + esc([sf > 0 ? (it.shortfall_action === 'lost' ? 'ขาด ' + formatQty(sf, pack) + ' สูญหาย/เสียหาย' + (it.shortfall_reason ? ' (' + it.shortfall_reason + ')' : '') : (returnLineLinked(it) ? 'ขาด ' + formatQty(sf, pack) + ' คืนยอดให้ รพ.สต.' : 'ขาด ' + formatQty(sf, pack))) : '', it.receive_note || ''].filter(Boolean).join(' · ')) + '</td></tr>';
+  }).join('');
+  return '<div class="to" style="margin-top:10px"><b>ผลการตรวจรับ: ' + esc(RETURN_STATUS[doc.status] || doc.status) + '</b>' + (doc.invs_doc_no ? ' · เลขที่ INVS ' + esc(doc.invs_doc_no) : '') + '</div>' +
+    '<table class="items"><thead><tr><th style="width:4%">ที่</th><th>ชื่อยา/เวชภัณฑ์</th><th style="width:10%">Lot</th><th style="width:8%">ส่ง</th><th style="width:8%">รับจริง</th><th style="width:9%">สภาพ</th><th style="width:8%">ผลจัดการ</th><th style="width:26%">หมายเหตุ</th></tr></thead><tbody>' + rows +
+    '<tr><td colspan="8" class="r">มูลค่ารับจริง <b>' + money(rec) + '</b> บาท' + (doc.receive_note ? ' · ' + esc(doc.receive_note) : '') + '</td></tr>' +
+    (doc.hospital_explanation ? '<tr><td colspan="8"><b>คำชี้แจง รพ.สต.:</b> ' + esc(doc.hospital_explanation) + '</td></tr>' : '') + '</tbody></table>';
 };
 const buildReturnFormHtml = (doc) => {
   const esc = function (v) { return String(v == null ? '' : v).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
@@ -1529,6 +1587,7 @@ const buildReturnFormHtml = (doc) => {
     '<th style="width:9%">มูลค่า<br>(บาท)</th><th style="width:10%">เหตุผล</th><th style="width:6%">รหัส</th></tr></thead><tbody>' + rows +
     (doc.note ? '<tr><td colspan="11"><b>หมายเหตุ:</b> ' + esc(doc.note) + '</td></tr>' : '') + '</tbody></table>' +
     '<table class="totals"><tr><th>รวมจำนวนรายการทั้งหมด:</th><td class="rt">' + items.length + ' รายการ</td></tr><tr><th>รวมมูลค่าส่งคืนทั้งสิ้น:</th><td class="big">' + money(total) + ' บาท</td></tr><tr><th>(ตัวอักษร)</th><td class="rt">' + bahtText(total) + '</td></tr></table>' +
+    returnReceiptHtml(doc, esc, money, expTh) +
     '<div class="to" style="margin-top:8px">จึงเรียนมาเพื่อโปรดพิจารณา</div>' +
     '<div class="sigs">' + sign('ผู้ส่งคืน', doc.created_by, doc.created_by_position) + sign('ผู้ตรวจสอบ', '', '') + sign('ผู้รับคืน', '', '') + sign('หัวหน้าคลังยา', '', '') + '</div>' +
     '</body></html>';

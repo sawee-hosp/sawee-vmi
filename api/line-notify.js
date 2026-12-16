@@ -2,6 +2,7 @@
 //   status     (admin) → โควตาเดือนนี้ + สถานะการสรุปล่าสุด
 //   test       → ส่งข้อความทดสอบหาตัวเอง
 //   dispensed  (admin, reqId) → แจ้ง จนท.รพ.สต. ว่าห้องยาจัดยาเรียบร้อย + ลิงก์ใบสรุปการจ่าย
+//   return_received (admin, returnDocId) → v6.34 แจ้ง จนท.รพ.สต. ว่าคลังตรวจรับใบคืนยาแล้ว (ครั้งเดียวต่อใบ)
 //   unlink     (admin, uid) → ยกเลิกการผูก LINE ของผู้ใช้
 const { fsGet, fsSet, fsPatch, fsQuery, quotaStatus, pushText, lineSettings, settingsBlock, verifyUser, isAdminRole, readJson, sheetUrl, thb, SITE } = require('./_lib/core');
 
@@ -46,6 +47,34 @@ async function notifyDispensed(reqId, admin) {
   return { sent, skipped, text };
 }
 
+const RET_STATUS = { Received: 'รับครบ', Partial: 'รับไม่ครบ', Rejected: 'ไม่รับ' };
+async function notifyReturnReceived(docId, admin) {
+  const r = await fsGet('stock_returns/' + docId);
+  if (!r) throw Object.assign(new Error('ไม่พบใบคืนยา'), { status: 404 });
+  if (!RET_STATUS[r.status]) return { sent: 0, skipped: 0, note: 'ใบยังไม่ได้ตรวจรับ' };
+  if (r.line_return_notified_at) return { sent: 0, skipped: 0, note: 'แจ้งไปแล้ว' };
+  const hid = String(r.hospital_id || '');
+  const staff = (await fsQuery('users', [['hospital_id', 'EQUAL', hid]])).filter(u => u.line_user_id && !isAdminRole(u.role) && u.status !== 'Inactive');
+  if (!staff.length) return { sent: 0, skipped: 0, note: 'ไม่มีผู้ใช้ รพ.สต. นี้ที่ผูก LINE' };
+  const blk = settingsBlock(await lineSettings(), 'staff');
+  if (blk) return { sent: 0, skipped: staff.length, blocked: blk };
+  const items = (r.items || []).filter(i => Number(i.returnQty) > 0);
+  const short = items.filter(i => Number(i.received_qty || 0) < Number(i.returnQty) - 1e-9);
+  const text = [
+    `📦 คลังยาตรวจรับใบคืนยาแล้ว: ${RET_STATUS[r.status]}`,
+    `${r.hospital_name || hid} · ใบ ${r.id || docId}`,
+    `ส่ง ${items.length} รายการ ${thb(r.totalValue)} บาท · รับจริง ${thb(r.received_value)} บาท`,
+    ...(short.length ? [``, `รายการที่รับไม่ครบ:`, ...short.slice(0, 10).map(i => `• ${i.name} Lot ${i.lotNo || '-'} ส่ง ${Number(i.returnQty)} รับ ${Number(i.received_qty || 0)} → ${i.shortfall_action === 'lost' ? 'ไม่คืนยอด' : 'คืนยอดเข้าคลังของ รพ.สต.'}`), `ชี้แจงได้ที่ เว็บ → คืนยา → ประวัติส่งคืน`] : []),
+    r.receive_note ? `หมายเหตุ: ${r.receive_note}` : '',
+    `${SITE()}/app.html`
+  ].filter(x => x !== '' || true).filter((x, i, a) => !(x === '' && (i === 0 || a[i - 1] === ''))).join('\n');
+  const quota = await quotaStatus();
+  let sent = 0, skipped = 0;
+  for (const u of staff) { const res = await pushText(u.line_user_id, text, { audience: 'staff', type: 'return_received', uid: u.id, name: u.name, quota }); if (res.ok) sent++; else skipped++; }
+  if (sent) await fsPatch('stock_returns/' + docId, { line_return_notified_at: new Date().toISOString(), line_return_notified_by: admin.name || admin.uid });
+  return { sent, skipped, text };
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'POST only' });
   try {
@@ -76,6 +105,11 @@ module.exports = async (req, res) => {
         if (!admin) return res.status(403).json({ ok: false, error: 'admin only' });
         if (!body.reqId) return res.status(400).json({ ok: false, error: 'reqId required' });
         return res.status(200).json({ ok: true, ...(await notifyDispensed(String(body.reqId), user)) });
+      }
+      case 'return_received': {
+        if (!admin) return res.status(403).json({ ok: false, error: 'admin only' });
+        if (!body.returnDocId) return res.status(400).json({ ok: false, error: 'returnDocId required' });
+        return res.status(200).json({ ok: true, ...(await notifyReturnReceived(String(body.returnDocId), user)) });
       }
       case 'unlink': {
         if (!admin) return res.status(403).json({ ok: false, error: 'admin only' });

@@ -65,6 +65,11 @@ async function runDigest({ dryRun }) {
       .map(r => `• ${r.dept_name || deptName.get(String(r.deptId)) || r.deptId} ${r.form_no || ''} (${(r.items || []).length} รายการ)`)
   ];
 
+  // v6.34 ใบคืนยา รพ.สต. ใหม่ (รอคลังตรวจรับ) — รวมในสรุปแอดมิน ไม่ส่งแยก (ประหยัดโควตา)
+  const newReturns = (await fsQuery('stock_returns', [['created_at', 'GREATER_THAN', { __ts: since }]]).catch(() => []))
+    .filter(r => r.status === 'Submitted')
+    .map(r => `• ${hospName.get(String(r.hospital_id)) || r.hospital_name || r.hospital_id} ${r.id || ''} (${(r.items || []).length} รายการ)`);
+
   // ล็อตใกล้หมดอายุ (VMI ของ รพ.สต.)
   // v6.9 ใช้สมมติฐานเดียวกับหน้าคลังยา: ยาที่มีจริง = Target Stock ล็อต EXP ใกล้สุดถูกใช้ไปก่อน
   const [rawLots, pars] = await Promise.all([fsQuery('vmi_virtual_lots', [['remaining_qty', 'GREATER_THAN', 0]]), fsQuery('config_par', [])]);
@@ -74,7 +79,7 @@ async function runDigest({ dryRun }) {
   const near30 = lots.filter(l => l.days <= 30), near180 = lots.filter(l => l.days > 30);
   const lotLine = (l, withHosp) => `• ${drugName.get(String(l.drug_id)) || l.drug_id} · Lot ${l.lot_no || '-'} · EXP ${expTh(l.expiry)} (${dayText(l.days)})${withHosp ? ' · ' + (hospName.get(String(l.hospital_id)) || l.hospital_id) : ''} · เหลือ ${Number(l.remaining_qty).toLocaleString('th-TH')}`;
 
-  const out = { since, newReqCount: newReqs.length, near30: near30.length, near180: near180.length, admin: null, staff: [], sent: 0, skipped: 0 };
+  const out = { since, newReqCount: newReqs.length, newReturnCount: newReturns.length, near30: near30.length, near180: near180.length, admin: null, staff: [], sent: 0, skipped: 0 };
   const quota = dryRun ? await quotaStatus() : null;
   const settings = await lineSettings();
   out.blocked = { admin: settingsBlock(settings, 'admin'), staff: settingsBlock(settings, 'staff') };
@@ -90,9 +95,10 @@ async function runDigest({ dryRun }) {
 
   // ----- แอดมิน -----
   const admins = linked.filter(u => isAdminRole(u.role));
-  if (newReqs.length || crossing.length) {
+  if (newReqs.length || crossing.length || newReturns.length) {
     const parts = ['สรุป Sawee Rxfill'];
     parts.push(newReqs.length ? `📥 ใบเบิกใหม่ ${newReqs.length} ใบ\n${newReqs.slice(0, 15).join('\n')}${newReqs.length > 15 ? `\n… และอีก ${newReqs.length - 15} ใบ` : ''}` : '📥 ไม่มีใบเบิกใหม่');
+    if (newReturns.length) parts.push(`📦 ใบคืนยารอตรวจรับ ${newReturns.length} ใบ\n${newReturns.slice(0, 10).join('\n')}${newReturns.length > 10 ? `\n… และอีก ${newReturns.length - 10} ใบ` : ''}`);
     if (crossing.length) {
       const hospCount = new Set(crossing.map(l => l.hospital_id)).size;
       parts.push(`⏰ ยาเพิ่งเข้าเกณฑ์ใกล้หมดอายุ ${hospCount} รพ.สต.\n• หมดอายุแล้ว/≤30 วัน: ${c30.length} ล็อต\n• ≤180 วัน: ${c180.length} ล็อต\n${crossing.slice(0, 15).map(l => lotLine(l, true)).join('\n')}${crossing.length > 15 ? `\n… และอีก ${crossing.length - 15} ล็อต` : ''}\n\n${DISCLAIMER}`);

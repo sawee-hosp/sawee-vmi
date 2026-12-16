@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.33.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.34.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -12,7 +12,7 @@
   - `internal.html` หน่วยงานใน รพ. + ห้องยา (PharmacyReqView: ดึงยอดใช้ HOSxP, ประมาณการ, พิมพ์ใบเบิก, Draft "รอส่ง")
   - `shared.js` JS ล้วน (ไม่มี JSX) — utils, calcPharmacySuggestion, buildInternalReqFormHtml (ใบพิมพ์), Firestore read-saver (IndexedDB cache + delta sync, tombstones, app_meta epoch, write hooks)
   - HTML ใช้ React 18 + Babel in-page (`<script type="text/babel">`)
-- `firebase/` — firestore.rules (v6.8), firestore.indexes.json
+- `firebase/` — firestore.rules (v6.34), firestore.indexes.json
 - `api/line-webhook.js` — Vercel function (Node, ไม่มี dependency) env: LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN, LINE_BOT_ID, FIREBASE_SERVICE_ACCOUNT, LINE_MONTHLY_LIMIT
 - `bridge/SaweeRefill/` — PHP Bridge/CLI (มีเฉพาะไฟล์ที่เคยแก้) ติดตั้งจริงที่ `C:\SaweeRefill\` (public/ cli/ tools/ private/ logs/ cache/)
   - `C:\xampp\htdocs\SaweeRefill\invs_api.php` เป็นไฟล์จิ๋ว `require 'C:\\SaweeRefill\\public\\invs_api.php';`
@@ -321,3 +321,15 @@
 - รพ.สต. นอกวันที่ 20–31: ไม่มีปุ่ม "เข้าสู่โหมดฉุกเฉิน" แล้ว → ปุ่ม `#out-period-emergency` ไปหน้าใบ ฉ (แอดมินไม่ถูกจำกัด, แก้ใบเดิมได้ตามเดิม)
 - แอดมิน ViewReqView `#req-convert-em` "แปลงเป็นใบ ฉ" (Draft/Pending/Rejected/ApprovalFailed ที่ยังไม่ส่ง INVS): transaction สร้าง rpst_emergency Approved (ผู้เบิก/วันที่ตามใบเดิม, `converted_from_req_id`) + ลบใบเดิม + ปลด merged_req_id ของใบ ฉ ที่รวมไว้ · audit REQUISITION_CONVERT_EMERGENCY · เตือนถ้าตัดยอดใช้ รบ.301 ไปแล้ว
 - tests/v633.js
+
+## v6.34 เฟส 2 รับคืนยา รพ.สต. (แอดมินแก้ได้ทุกขั้น)
+- สถานะ `stock_returns`: Submitted (ส่งคืนแล้ว รอรับ) → Received / Partial / Rejected · Cancelled · ใบเดิม Completed = "รับแล้ว (ระบบเดิม)" ดูอย่างเดียว · shared.js `RETURN_STATUS/RETURN_CONDITIONS/RETURN_DISPOSITIONS/RETURN_SHORTFALL`
+- ส่งคืน = ตัด lot + เครดิตเหมือนเดิม และเก็บรายบรรทัด `stock_out` (ยอดที่ตัดจาก lot) · `credit_out` (ยอดที่หักเครดิต) · `stock_lot_doc_id`
+- app.html `applyReturnState(ctx, docId, build, meta)`: ทุกการเปลี่ยน (ตรวจรับ/แก้/ไม่รับ/ยกเลิก/เปิดกลับ) ใน transaction เดียว → เป้าหมาย `returnLineTarget(it, status)` เทียบ stock_out → ปรับ lot + เครดิตเฉพาะส่วนต่าง (กดซ้ำไม่ซ้ำ · คืนเครดิตไม่เกิน credit_out) · event STOCK_RETURN `return_action` (นับใน R-07 อัตโนมัติ) · audit STOCK_RETURN_RECEIVE/EDIT/REOPEN/CANCEL
+  - บรรทัดผูก lot = รายการปกติ หรือเพิ่มเองที่จับคู่ lot (`manual_mode:'match'`) · `'none'` = ไม่กระทบสต็อก · เปลี่ยน lot ของบรรทัดที่ตัดแล้วไม่ได้ (ตั้ง 0 แล้วเพิ่มบรรทัดใหม่)
+  - ส่วนที่ขาด: `shortfall_action` restore (คืนยอดให้ รพ.สต.) / lost (ไม่คืนยอด ต้องมี shortfall_reason) · `returnStatusFromLines` · `returnReceiveErrors`
+- แอดมิน เมนู "รับคืนยา รพ.สต." (`ReturnReceiveView`): กรองสถานะ/รพ.สต./เดือน/ค้นหา · ตรวจรับราย lot (ส่ง/รับจริง/สภาพ/ผลจัดการ/หมายเหตุ) · แก้จำนวนส่ง · เพิ่มบรรทัดจาก lot ของ รพ.สต. · ไม่รับทั้งใบ (ต้องมีหมายเหตุ) · ยกเลิก (ต้องมีเหตุผล) · เปิดกลับเป็นรอรับ · กล่องข้อมูลคีย์ INVS (เฉพาะ "เข้าคลัง") + `invs_doc_no` (ไม่เขียน INVS) · แท็บสรุปส่ง/รับจริง + CSV · ป้าย `ReturnPendingBadge` บนแดชบอร์ด
+- รพ.สต. ประวัติคืนยา: สถานะ · ยกเลิกใบที่รอรับ (คืนยอด) · ชี้แจง `hospital_explanation` · ใบพิมพ์มีส่วน "ผลการตรวจรับ" (`returnReceiptHtml`) เฉพาะใบที่ตรวจรับแล้ว
+- LINE: ใบคืนใหม่รวมในสรุปแอดมิน 15:00 (line-cron) · ตรวจรับครั้งแรก → line-notify `return_received` แจ้ง จนท. ครั้งเดียว/ใบ (`line_return_notified_at`)
+- rules v6.34: รพ.สต. สร้างได้เฉพาะ Submitted · ยกเลิกของตัวเองขณะ Submitted · ชี้แจงหลังตรวจรับ · ที่เหลือแอดมิน
+- tests/v634.js

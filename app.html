@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.33.0"></script>
+  <script src="shared.js?v=6.34.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.33.0';
+      var need = '6.34.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -1061,6 +1061,83 @@
       );
     };
 
+    const RETURN_BADGE_CLS = { Submitted: 'bg-amber-100 text-amber-800', Received: 'bg-emerald-100 text-emerald-800', Partial: 'bg-orange-100 text-orange-800', Rejected: 'bg-red-100 text-red-700', Cancelled: 'bg-slate-100 text-slate-500', Completed: 'bg-slate-100 text-slate-600' };
+    const ReturnStatusBadge = ({ doc }) => { const st = doc?.status || 'Completed'; return <span className={`inline-block text-xs font-black px-2 py-0.5 rounded ${RETURN_BADGE_CLS[st] || 'bg-slate-100'}`}>{RETURN_STATUS[st] || st}</span>; };
+    // ===== v6.34 รับคืนยา: เปลี่ยนสถานะ/แก้ใบ แล้วปรับ lot + เครดิต รพ.สต. ตามส่วนต่างของ stock_out รายบรรทัด (ใน transaction เดียว ทำซ้ำได้ไม่ตัด/คืนซ้ำ) =====
+    // build(cur) → { items, status, fields } · stock_out = ยอดที่ตัดออกจาก lot แล้ว · credit_out = ยอดที่หักจากเครดิตแล้ว (คืนได้ไม่เกินนี้)
+    const applyReturnState = async (ctx, returnId, build, meta = {}) => {
+      const ref = db.collection('stock_returns').doc(String(returnId));
+      const ts = firebase.firestore.FieldValue.serverTimestamp();
+      const user = ctx.currentUser;
+      let result = null;
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) throw new Error('ไม่พบใบคืนยา');
+        const cur = { _docId: snap.id, ...snap.data() };
+        const rid = String(cur.id || returnId);
+        if (cur.status === 'Completed') throw new Error('ใบระบบเดิม (Completed) แก้ไขไม่ได้');
+        const next = build(cur);
+        const hospId = String(cur.hospital_id);
+        const items = (next.items || cur.items || []).map(it => ({ ...it }));
+        // ส่วนต่างรายบรรทัด
+        const lines = items.map((it, idx) => ({ it, idx, before: toNonNegativeNumber(it.stock_out), target: returnLineTarget(it, next.status) }))
+          .map(x => ({ ...x, delta: x.target - x.before }));
+        // บรรทัดที่เคยตัด lot เดิมแต่เปลี่ยน lot / ยกเลิกจับคู่ → ต้องคืนของ lot เดิมก่อน (ไม่อนุญาต: ให้ตั้งจำนวนเป็น 0 แล้วเพิ่มบรรทัดใหม่)
+        lines.forEach(x => { if (x.before > 0 && x.it.stock_lot_doc_id && x.it.stock_lot_doc_id !== x.it.lotDocId) throw new Error(`${x.it.name}: เปลี่ยน Lot ของบรรทัดที่ตัดสต๊อกแล้วไม่ได้ — ตั้งจำนวนเป็น 0 แล้วเพิ่มบรรทัดใหม่`); });
+        const changed = lines.filter(x => Math.abs(x.delta) > 1e-9);
+        const lotIds = [...new Set(changed.map(x => String(x.it.stock_lot_doc_id || x.it.lotDocId)))];
+        const drugIds = [...new Set(changed.map(x => String(x.it.drugId)))];
+        const lotSnaps = await Promise.all(lotIds.map(id => tx.get(db.collection('vmi_virtual_lots').doc(id))));
+        const crSnaps = await Promise.all(drugIds.map(id => tx.get(db.collection('current_excess').doc(`${hospId}_${id}`))));
+        const lots = new Map(lotIds.map((id, i) => [id, lotSnaps[i]]));
+        const credit = new Map(drugIds.map((id, i) => [id, crSnaps[i].exists && Number.isFinite(Number(crSnaps[i].data().excess_balance)) ? toSafeNumber(crSnaps[i].data().excess_balance) : 0]));
+        const creditStart = new Map(credit);
+        const lotLeft = new Map();
+        lotIds.forEach(id => { const sn = lots.get(id); if (!sn.exists) throw new Error(`ไม่พบ Lot ในคลัง รพ.สต. (${id}) — แก้ด้วยการตรวจนับแทน`); if (String(sn.data().hospital_id) !== hospId) throw new Error('Lot ไม่ใช่ของ รพ.สต. นี้'); lotLeft.set(id, toNonNegativeNumber(sn.data().remaining_qty)); });
+        const lotStart = new Map(lotLeft);
+        const evByDrug = new Map();
+        changed.forEach(x => {
+          const lid = String(x.it.stock_lot_doc_id || x.it.lotDocId); const did = String(x.it.drugId);
+          const left = lotLeft.get(lid) - x.delta;
+          if (left < -1e-9) throw new Error(`${x.it.name} Lot ${x.it.lotNo || '-'}: คงเหลือในคลัง รพ.สต. ไม่พอ (เหลือ ${lotLeft.get(lid)})`);
+          lotLeft.set(lid, Math.max(0, left));
+          const cOut = toNonNegativeNumber(x.it.credit_out);
+          let cDelta;
+          if (x.delta > 0) { const avail = Math.max(0, credit.get(did)); const use = Math.min(avail, x.delta); cDelta = -use; items[x.idx].credit_out = cOut + use; }
+          else { const keep = Math.min(cOut, x.target); cDelta = cOut - keep; items[x.idx].credit_out = keep; }
+          credit.set(did, credit.get(did) + cDelta);
+          items[x.idx].stock_out = x.target;
+          items[x.idx].stock_lot_doc_id = x.target > 0 ? lid : '';
+          const g = evByDrug.get(did) || { qty: 0, credit: 0, allocations: [] };
+          g.qty -= x.delta; g.credit += cDelta; g.allocations.push({ lot_doc_id: lid, lot_no: x.it.lotNo || '', expiry: x.it.expiryDate || '', qty: -x.delta });
+          evByDrug.set(did, g);
+        });
+        items.forEach((it, i) => { if (!(Math.abs(lines[i].delta) > 1e-9) && lines[i].target > 0 && !it.stock_lot_doc_id) items[i].stock_lot_doc_id = String(it.lotDocId); });
+        lotIds.forEach(id => {
+          if (Math.abs(lotLeft.get(id) - lotStart.get(id)) < 1e-9) return;
+          tx.update(db.collection('vmi_virtual_lots').doc(id), { remaining_qty: lotLeft.get(id), active: lotLeft.get(id) > 0, manual_adjusted_at: ts,
+            manual_adjusted_by_uid: user.uid, manual_adjusted_by_name: user.name, manual_adjust_reason: `คืนยา ${rid} (${meta.label || next.status})`, updated_at: ts });
+        });
+        const lotSumBefore = (did) => lotIds.filter(id => String(lots.get(id).data().drug_id) === did).reduce((s, id) => s + lotStart.get(id), 0);
+        evByDrug.forEach((g, did) => {
+          const before = lotSumBefore(did);
+          tx.set(db.collection('vmi_stock_events').doc(), { hospital_id: hospId, drug_id: did, event_type: 'STOCK_RETURN', return_action: meta.action || next.status, qty_delta: g.qty, before_qty: before, after_qty: Math.max(0, before + g.qty),
+            allocations: g.allocations, credit_before: creditStart.get(did), credit_after: credit.get(did), credit_delta: g.credit,
+            source_return_id: rid, reason: `คืนยา: ${meta.label || RETURN_STATUS[next.status] || next.status}`, actor_uid: user.uid, actor_name: user.name,
+            source: 'RETURN_RECEIVE', created_at: ts, schema_version: APP_SCHEMA_VERSION });
+          tx.set(db.collection('current_excess').doc(`${hospId}_${did}`), { hospital_id: hospId, drug_id: did, excess_balance: Math.max(0, credit.get(did)), last_updated: ts }, { merge: true });
+        });
+        const docItems = items.map(it => ({ ...it, returnValue: returnLineValue(it, it.returnQty) }));
+        const upd = { ...(next.fields || {}), status: next.status, items: docItems, totalValue: docItems.reduce((s, it) => s + it.returnValue, 0),
+          received_value: RETURN_FINAL.includes(next.status) ? docItems.reduce((s, it) => s + returnLineValue(it, it.received_qty), 0) : 0, updated_at: ts };
+        tx.update(ref, upd);
+        tx.set(db.collection('audit_logs').doc(), buildAuditPayload(user, meta.audit || 'STOCK_RETURN_UPDATE', 'stock_returns', rid,
+          { hospital_id: hospId, from: cur.status, to: next.status, label: meta.label || '', stock_changes: [...evByDrug.entries()].map(([d, g]) => ({ drug_id: d, qty_delta: g.qty, credit_delta: g.credit })) }));
+        result = { from: cur.status, to: next.status, changes: evByDrug.size };
+      });
+      return result;
+    };
+
     // ===== v6.11 ส่งใบ รบ.301 = ตัดคลังพร้อมกัน =====
     // ตัดยอดใช้ผู้ป่วย (getRb301UsageQty) ออกจากคลังเสมือนทันทีที่ส่งใบเบิก (FEFO) — ตัดเฉพาะส่วนที่ยังไม่เคยตัดของใบนี้ (แก้ใบแล้วส่งใหม่ไม่ตัดซ้ำ)
     // ไม่ประทับ manual_adjusted_at (ไม่ใช่การตรวจนับ) · ตอนจัดยาเสร็จ engine กระทบยอดกับยอดคงเหลือที่แจ้งอีกครั้งตามเดิม
@@ -1403,6 +1480,7 @@
       return (
         <div className="space-y-8 animate-fade-in w-full">
           {isAdmin && <DirectorSettingButton ctx={ctx} autoPrompt />}
+          {isAdmin && <ReturnPendingBadge ctx={ctx} />}
           <div className="flex flex-col md:flex-row justify-between items-start md:items-end bg-white p-6 rounded-2xl shadow-sm border border-slate-100 gap-4 w-full">
             <div>
               <h2 className="text-3xl font-extrabold text-slate-800">ภาพรวมระบบเติมยา VMI</h2>
@@ -1624,6 +1702,8 @@ const ReturnDrugView = ({ ctx }) => {
       const [isSubmitting, setIsSubmitting] = useState(false);
       const [returnTab, setReturnTab] = useState('new');
       const [historyList, setHistoryList] = useState([]);
+      const [histReload, setHistReload] = useState(0);
+      const [explainDraft, setExplainDraft] = useState({});
       const [reload, setReload] = useState(0);
       const [addSearch, setAddSearch] = useState('');
 
@@ -1663,7 +1743,23 @@ const ReturnDrugView = ({ ctx }) => {
         db.collection('stock_returns').where('hospital_id', '==', hospId).get().then(snap => {
           setHistoryList(snap.docs.map(d => ({ _docId: d.id, ...d.data() })).sort((a, b) => (b.created_at?.seconds || 0) - (a.created_at?.seconds || 0)));
         });
-      }, [returnTab, hospId]);
+      }, [returnTab, hospId, histReload]);
+
+      // v6.34 รพ.สต. ยกเลิกใบที่ยังรอรับ (คืน lot + เครดิต) / ชี้แจงผลตรวจรับ
+      const cancelReturn = (h) => ctx.setConfirmDialog({ title: `ยกเลิกใบคืนยา ${h.id}?`, message: 'ระบบจะคืนยอดเข้าคลังยาของฉันและเครดิตตามเดิม', icon: 'fa-ban', iconColor: 'text-red-500', confirmBtnClass: 'bg-red-600 hover:bg-red-700', confirmText: 'ยกเลิกใบคืน',
+        onConfirm: async () => {
+          try {
+            await applyReturnState(ctx, h._docId, (cur) => { if (cur.status !== 'Submitted') throw new Error('ใบนี้คลังรับแล้ว/ยกเลิกแล้ว — ติดต่อแอดมิน'); return { status: 'Cancelled', fields: { cancelled_at: firebase.firestore.FieldValue.serverTimestamp(), cancelled_by_uid: ctx.currentUser.uid, cancelled_by_name: safeText(ctx.currentUser.name), cancel_reason: 'รพ.สต. ยกเลิกเอง' } }; }, { action: 'CANCEL', label: 'ยกเลิกโดย รพ.สต.', audit: 'STOCK_RETURN_CANCEL' });
+            ctx.showToast('ยกเลิกใบคืนแล้ว — คืนยอดเข้าคลังยาของฉัน'); setHistReload(x => x + 1); setReload(x => x + 1);
+          } catch (e) { ctx.showToast('ยกเลิกไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+        } });
+      const saveExplain = async (h) => {
+        const text = safeText(explainDraft[h._docId] ?? h.hospital_explanation);
+        try {
+          await db.collection('stock_returns').doc(h._docId).update({ hospital_explanation: text, hospital_explanation_at: firebase.firestore.FieldValue.serverTimestamp(), hospital_explanation_by_name: safeText(ctx.currentUser.name), updated_at: firebase.firestore.FieldValue.serverTimestamp() });
+          ctx.showToast('บันทึกคำชี้แจงแล้ว'); setHistReload(x => x + 1);
+        } catch (e) { ctx.showToast('บันทึกไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+      };
 
       const expBadge = (days) => days === null ? null : days < 0
         ? <span className="ml-1 text-[10px] font-black px-1.5 py-0.5 rounded bg-red-600 text-white">หมดอายุแล้ว</span>
@@ -1717,7 +1813,7 @@ const ReturnDrugView = ({ ctx }) => {
             created_by: ctx.currentUser.name, created_by_position: safeText(ctx.currentUser.position), created_by_uid: ctx.currentUser.uid,
             created_at: firebase.firestore.FieldValue.serverTimestamp(), return_date: toYmd(new Date()), note: safeText(note),
             items, totalValue: items.reduce((s, it) => s + it.returnValue, 0), manual_item_count: manual.length,
-            status: 'Completed', stock_source: 'VMI_VIRTUAL_LOTS', form_version: 2, schema_version: APP_SCHEMA_VERSION
+            status: 'Submitted', stock_source: 'VMI_VIRTUAL_LOTS', form_version: 3, schema_version: APP_SCHEMA_VERSION, updated_at: firebase.firestore.FieldValue.serverTimestamp()
           };
           await db.runTransaction(async (tx) => {
             const lotRefs = lotLines.map(x => db.collection('vmi_virtual_lots').doc(x.l.id));
@@ -1731,7 +1827,6 @@ const ReturnDrugView = ({ ctx }) => {
               if (!sn.exists) throw new Error(`ไม่พบ Lot ${x.l.lot_no} ของ ${x.d.name} กรุณารีเฟรช`);
               if (Math.abs(toNonNegativeNumber(sn.data().remaining_qty) - x.l.remaining) > 0.000001) throw new Error(`Lot ${x.l.lot_no || x.l.id} ของ ${x.d.name} ถูกเปลี่ยนแล้ว กรุณารีเฟรช`);
             });
-            tx.set(returnRef, returnDoc);
             lotLines.forEach((x, i) => {
               const left = x.l.remaining - x.q;
               tx.update(lotRefs[i], { remaining_qty: left, active: left > 0, manual_adjusted_at: firebase.firestore.FieldValue.serverTimestamp(),
@@ -1742,6 +1837,10 @@ const ReturnDrugView = ({ ctx }) => {
               const sum = lines.reduce((s, x) => s + x.q, 0);
               const cr = returnCreditChange(creditBefore.get(d.drugId), d.currentBal, sum);
               creditLog.push({ drug_id: d.drugId, lot_before: d.currentBal, ...cr });
+              // v6.34 บันทึกยอดที่ตัดแล้วรายบรรทัด (stock_out / credit_out) ใช้คืนยอดตอนยกเลิก/ไม่รับ โดยไม่คืนซ้ำ
+              let creditLeft = -cr.credit_delta;
+              returnDoc.items.forEach(it => { if (it.manual || String(it.drugId) !== String(d.drugId)) return; const use = Math.min(creditLeft, toNonNegativeNumber(it.returnQty)); creditLeft -= use;
+                it.stock_out = toNonNegativeNumber(it.returnQty); it.stock_lot_doc_id = it.lotDocId; it.credit_out = use; });
               tx.set(db.collection('vmi_stock_events').doc(), { hospital_id: hospId, drug_id: d.drugId, event_type: 'STOCK_RETURN', qty_delta: -sum, before_qty: d.currentBal,
                 after_qty: Math.max(0, d.currentBal - sum), allocations: lines.map(x => ({ lot_doc_id: x.l.id, lot_no: x.l.lot_no, expiry: x.l.expiry, qty: x.q })),
                 credit_before: cr.credit_before, credit_after: cr.credit_after, credit_delta: cr.credit_delta, credit_missing: cr.credit_missing, credit_shortfall: cr.credit_shortfall, credit_lot_mismatch: cr.credit_lot_mismatch,
@@ -1750,6 +1849,7 @@ const ReturnDrugView = ({ ctx }) => {
               tx.set(db.collection('current_excess').doc(`${hospId}_${d.drugId}`), { hospital_id: hospId, drug_id: d.drugId, excess_balance: cr.credit_after,
                 last_updated: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true });
             });
+            tx.set(returnRef, returnDoc);
             tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'STOCK_RETURN', 'stock_returns', returnId, { hospital_id: hospId, item_count: items.length, manual_item_count: manual.length, total_value: returnDoc.totalValue,
               credit_changes: creditLog, credit_review_needed: creditLog.some(c => c.credit_missing || c.credit_shortfall > 0 || c.credit_lot_mismatch) }));
           });
@@ -1758,7 +1858,7 @@ const ReturnDrugView = ({ ctx }) => {
             const q = JSON.parse(localStorage.getItem(returnQueueKey) || '[]');
             localStorage.setItem(returnQueueKey, JSON.stringify((Array.isArray(q) ? q : []).map(String).filter(id => !done.has(id))));
           } catch (e) { /* ignore */ }
-          ctx.showToast(`บันทึกใบคืนยา ${returnId} แล้ว — ตัด Virtual Stock ${lotLines.length} ล็อต${manual.length ? ` · รายการเพิ่มเอง ${manual.length} รายการ (ไม่ตัดสต๊อก รอแอดมินตรวจ)` : ''}`);
+          ctx.showToast(`ส่งใบคืนยา ${returnId} แล้ว (รอคลังตรวจรับ) — ตัด Virtual Stock ${lotLines.length} ล็อต${manual.length ? ` · รายการเพิ่มเอง ${manual.length} รายการ (ไม่ตัดสต๊อก รอแอดมินตรวจ)` : ''}`);
           await printHtmlDocument(buildReturnFormHtml(withOldCodes({ ...returnDoc, created_at: new Date() })));
           setManualRows([]); setNote(''); setReasonByDrug({}); setReload(x => x + 1);
           await ctx.refreshData();
@@ -1879,7 +1979,7 @@ const ReturnDrugView = ({ ctx }) => {
               <table className="w-full text-left border-collapse whitespace-nowrap text-[13px]">
                 <thead className="bg-slate-100 text-slate-700"><tr>
                   <th className="p-3 font-bold border-b">เลขที่</th><th className="p-3 font-bold border-b">วันที่ส่งคืน</th><th className="p-3 font-bold border-b">ผู้ส่งคืน</th>
-                  <th className="p-3 text-center font-bold border-b">รายการ</th><th className="p-3 text-right font-bold border-b">มูลค่ารวม (บาท)</th><th className="p-3 text-center font-bold border-b">พิมพ์</th>
+                  <th className="p-3 text-center font-bold border-b">รายการ</th><th className="p-3 text-right font-bold border-b">มูลค่ารวม (บาท)</th><th className="p-3 font-bold border-b">สถานะ</th><th className="p-3 text-center font-bold border-b">พิมพ์</th>
                 </tr></thead>
                 <tbody>
                   {historyList.map(h => (
@@ -1889,14 +1989,195 @@ const ReturnDrugView = ({ ctx }) => {
                       <td className="p-3 text-slate-600">{h.created_by}</td>
                       <td className="p-3 text-center text-red-600 font-bold">{h.items?.length || 0}{h.manual_item_count ? <span className="text-[10px] text-amber-700"> (เพิ่มเอง {h.manual_item_count})</span> : null}</td>
                       <td className="p-3 text-right font-bold text-slate-800">{toNonNegativeNumber(h.totalValue).toLocaleString('th-TH', { minimumFractionDigits: 2 })}</td>
+                      <td className="p-3 whitespace-normal min-w-[14rem]"><ReturnStatusBadge doc={h} />
+                        {h.status === 'Submitted' && <button id={`ret-cancel-${h._docId}`} onClick={() => cancelReturn(h)} className="ml-2 text-xs font-bold text-red-600 hover:underline">ยกเลิกใบ</button>}
+                        {RETURN_FINAL.includes(h.status) && <div className="mt-1 text-xs text-slate-500">รับจริง {toNonNegativeNumber(h.received_value).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท</div>}
+                        {RETURN_FINAL.includes(h.status) && h.status !== 'Received' && <div className="mt-1 flex gap-1"><input id={`ret-explain-${h._docId}`} value={explainDraft[h._docId] ?? (h.hospital_explanation || '')} onChange={e => setExplainDraft(p => ({ ...p, [h._docId]: e.target.value }))} placeholder="ชี้แจง (ถ้ามี)" className="flex-1 border rounded px-2 py-1 text-xs" /><button onClick={() => saveExplain(h)} className="text-xs px-2 rounded bg-slate-700 text-white font-bold">บันทึก</button></div>}
+                      </td>
                       <td className="p-3 text-center"><button onClick={() => printHtmlDocument(buildReturnFormHtml(withOldCodes(h)))} className="bg-blue-100 text-blue-700 px-4 py-1.5 rounded-lg font-bold hover:bg-blue-200"><i className="fa-solid fa-print mr-1"></i>พิมพ์ใบคืน</button></td>
                     </tr>
                   ))}
-                  {historyList.length === 0 && <tr><td colSpan="6" className="p-8 text-center text-slate-400">ไม่มีประวัติการส่งคืนยา</td></tr>}
+                  {historyList.length === 0 && <tr><td colSpan="7" className="p-8 text-center text-slate-400">ไม่มีประวัติการส่งคืนยา</td></tr>}
                 </tbody>
               </table>
             </div>
           )}
+        </div>
+      );
+    };
+
+    // ===== v6.34 รับคืนยา รพ.สต. (แอดมิน) — ตรวจรับราย Lot · แก้ไขได้ทุกขั้น · ข้อมูลคีย์ INVS · สรุปส่ง/รับจริง =====
+    const RETURN_COND_FROM_REASON = { expired: 'expired', near_expiry: 'near_expiry', damaged: 'damaged' };
+    const returnDraftLine = (it, cur) => ({ ...it,
+      received_qty: it.received_qty ?? toNonNegativeNumber(it.returnQty),
+      condition: it.condition || RETURN_COND_FROM_REASON[it.reason] || 'good',
+      disposition: it.disposition || 'stock',
+      shortfall_action: it.shortfall_action || 'restore',
+      manual_mode: it.manual ? (it.manual_mode || '') : it.manual_mode });
+    const ReturnPendingBadge = ({ ctx }) => {
+      const [n, setN] = useState(0);
+      useEffect(() => { db.collection('stock_returns').where('status', '==', 'Submitted').get().then(sn => setN(sn.size)).catch(() => {}); }, []);
+      if (!n) return null;
+      return <button id="return-pending-badge" onClick={() => ctx.setCurrentView('return_receive')} className="w-full text-left bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-5 py-3 font-bold hover:bg-amber-100"><i className="fa-solid fa-box-open mr-2"></i>ใบคืนยา รพ.สต. รอตรวจรับ <span className="bg-amber-500 text-white rounded-full px-2 py-0.5 ml-1">{n}</span> ใบ — กดเพื่อไปหน้ารับคืนยา</button>;
+    };
+    const ReturnReceiveView = ({ ctx }) => {
+      const [list, setList] = useState([]);
+      const [loading, setLoading] = useState(false);
+      const [tab, setTab] = useState('list');
+      const [fStatus, setFStatus] = useState('Submitted');
+      const [fHosp, setFHosp] = useState('');
+      const [fMonth, setFMonth] = useState('');
+      const [q, setQ] = useState('');
+      const [openId, setOpenId] = useState(null);
+      const [draft, setDraft] = useState(null);
+      const [hospLots, setHospLots] = useState([]);
+      const [busy, setBusy] = useState(false);
+      const [addLot, setAddLot] = useState('');
+      const [addQty, setAddQty] = useState('');
+      const load = async () => {
+        setLoading(true);
+        try { const sn = await db.collection('stock_returns').get(); const l = sn.docs.map(d => ({ _docId: d.id, ...d.data() })).sort((a, b) => tsToMillis(b.created_at) - tsToMillis(a.created_at)); setList(l); return l; }
+        catch (e) { ctx.showToast('โหลดใบคืนยาไม่สำเร็จ: ' + (e?.message || e), 'error'); return null; }
+        finally { setLoading(false); }
+      };
+      useEffect(() => { load(); }, []);
+      const hospName = (id) => ctx.findHospital(id)?.hospital_name || id;
+      const monthOf = (d) => safeText(d.return_date).slice(0, 7) || toYmd(new Date(tsToMillis(d.created_at) || Date.now())).slice(0, 7);
+      const months = [...new Set(list.map(monthOf))].sort().reverse();
+      const shown = list.filter(d => (!fStatus || (d.status || 'Completed') === fStatus) && (!fHosp || String(d.hospital_id) === fHosp) && (!fMonth || monthOf(d) === fMonth)
+        && (!q.trim() || `${d.id} ${d.hospital_name} ${d.invs_doc_no || ''} ${(d.items || []).map(i => i.name + ' ' + i.lotNo).join(' ')}`.toLowerCase().includes(q.trim().toLowerCase())));
+      const cur = openId ? list.find(d => d._docId === openId) : null;
+      const open = async (d) => {
+        setOpenId(d._docId); setDraft({ items: (d.items || []).map(it => returnDraftLine(it, d)), receive_note: d.receive_note || '', invs_doc_no: d.invs_doc_no || '', reason: '' }); setAddLot(''); setAddQty('');
+        try { const sn = await db.collection('vmi_virtual_lots').where('hospital_id', '==', String(d.hospital_id)).get(); setHospLots(sn.docs.map(x => ({ id: x.id, ...x.data() }))); } catch (e) { setHospLots([]); }
+      };
+      const patch = (i, p) => setDraft(dr => ({ ...dr, items: dr.items.map((it, k) => k === i ? { ...it, ...p } : it) }));
+      const lotLabel = (l) => `${ctx.findDrug(l.drug_id)?.drug_name || l.drug_id} · Lot ${l.lot_no || '-'} · EXP ${l.expiry || '-'} · เหลือ ${toNonNegativeNumber(l.remaining_qty).toLocaleString()}`;
+      const mergeItems = (c, src = draft.items) => {
+        const ci = c.items || [];
+        if (src.length < ci.length) throw new Error('ใบถูกแก้จากที่อื่น — ปิดแล้วเปิดใหม่');
+        return src.map((d, i) => ({ ...d, returnQty: toNonNegativeNumber(d.returnQty), received_qty: Math.min(toNonNegativeNumber(d.received_qty), toNonNegativeNumber(d.returnQty)),
+          stock_out: toNonNegativeNumber(ci[i]?.stock_out), credit_out: toNonNegativeNumber(ci[i]?.credit_out), stock_lot_doc_id: ci[i]?.stock_lot_doc_id || '' }));
+      };
+      const resetDraft = (d) => setDraft(dr => ({ items: (d.items || []).map(it => returnDraftLine(it, d)), receive_note: d.receive_note || '', invs_doc_no: d.invs_doc_no || '', reason: dr?.reason || '' }));
+      const run = async (fn, okMsg) => { setBusy(true); try { const r = await fn(); ctx.showToast(okMsg); const l = await load(); const d = l && openId ? l.find(x => x._docId === openId) : null; if (d) resetDraft(d); return r; } catch (e) { ctx.showToast(e?.message || String(e), 'error'); return null; } finally { setBusy(false); } };
+      const ts = () => firebase.firestore.FieldValue.serverTimestamp();
+      const by = () => ({ uid: ctx.currentUser.uid, name: safeText(ctx.currentUser.name) });
+      const saveEdit = () => run(() => applyReturnState(ctx, cur._docId, (c) => ({ status: c.status, items: mergeItems(c), fields: { admin_edited_at: ts(), admin_edited_by_name: by().name } }), { action: 'EDIT', label: 'แอดมินแก้ใบ', audit: 'STOCK_RETURN_EDIT' }), 'บันทึกการแก้ไขแล้ว (ปรับสต๊อก รพ.สต. ตามส่วนต่าง)');
+      const receive = async (rejectAll) => {
+        let items = draft.items;
+        if (rejectAll) { if (!safeText(draft.receive_note)) return ctx.showToast('ไม่รับทั้งใบ — ระบุเหตุผลในช่องหมายเหตุการรับ', 'error'); items = items.map(it => ({ ...it, received_qty: 0, shortfall_action: 'restore', manual_mode: it.manual ? (it.manual_mode || 'none') : it.manual_mode })); setDraft(d => ({ ...d, items })); }
+        const errs = returnReceiveErrors(items);
+        if (errs.length) return ctx.showToast(errs.slice(0, 3).join(' · '), 'error');
+        const wasSubmitted = cur.status === 'Submitted';
+        const r = await run(() => applyReturnState(ctx, cur._docId, (c) => {
+          const merged = mergeItems(c, items);
+          return { status: returnStatusFromLines(merged), items: merged, fields: { receive_note: safeText(draft.receive_note), received_at: ts(), received_by_uid: by().uid, received_by_name: by().name, ...(c.first_received_at ? {} : { first_received_at: ts() }) } };
+        }, { action: 'RECEIVE', label: rejectAll ? 'ไม่รับทั้งใบ' : 'ตรวจรับ', audit: 'STOCK_RETURN_RECEIVE' }), rejectAll ? 'บันทึก "ไม่รับ" แล้ว — คืนยอดให้ รพ.สต.' : 'บันทึกผลตรวจรับแล้ว');
+        if (r && wasSubmitted) callLineApi('/api/line-notify', { action: 'return_received', returnDocId: cur._docId }).catch(e => console.warn('LINE return notify:', e.message));
+      };
+      const setStatus = (status, label, audit) => {
+        if (status === 'Cancelled' && !safeText(draft.reason)) return ctx.showToast('ระบุเหตุผลการยกเลิก', 'error');
+        return run(() => applyReturnState(ctx, cur._docId, (c) => ({ status, items: mergeItems(c), fields: status === 'Cancelled' ? { cancelled_at: ts(), cancelled_by_uid: by().uid, cancelled_by_name: by().name, cancel_reason: safeText(draft.reason) } : { reopened_at: ts(), reopened_by_name: by().name } }), { action: status === 'Submitted' ? 'REOPEN' : 'CANCEL', label, audit }), `${label} แล้ว`);
+      };
+      const saveInvs = () => run(() => db.collection('stock_returns').doc(cur._docId).update({ invs_doc_no: safeText(draft.invs_doc_no), invs_keyed_at: ts(), invs_keyed_by_name: by().name, updated_at: ts() }), 'บันทึกเลขเอกสาร INVS แล้ว');
+      const addLine = () => {
+        const l = hospLots.find(x => x.id === addLot); const qn = toNonNegativeNumber(addQty);
+        if (!l || qn <= 0) return ctx.showToast('เลือก Lot และจำนวน', 'error');
+        const drug = ctx.findDrug(l.drug_id) || {};
+        setDraft(d => ({ ...d, items: [...d.items, returnDraftLine({ drugId: String(l.drug_id), name: drug.drug_name || l.drug_id, unit: ctx.findUnitName(drug), packSize: safePackSize(drug.pack_size), price: toNonNegativeNumber(drug.price),
+          lotDocId: l.id, lotNo: safeText(l.lot_no), expiryDate: safeText(l.expiry), returnQty: qn, reason: 'other', manual: true, manual_mode: 'match', admin_added: true, received_qty: qn })] }));
+        setAddLot(''); setAddQty('');
+      };
+
+      const summary = useMemo(() => {
+        const g = new Map();
+        list.forEach(d => { const k = `${d.hospital_id}|${monthOf(d)}`; const x = g.get(k) || { hosp: d.hospital_id, month: monthOf(d), docs: 0, sent: 0, received: 0, pending: 0, legacy: 0 };
+          const st = d.status || 'Completed'; if (st === 'Cancelled') { g.set(k, x); return; }
+          x.docs++; x.sent += toNonNegativeNumber(d.totalValue);
+          if (RETURN_FINAL.includes(st)) x.received += toNonNegativeNumber(d.received_value); else if (st === 'Submitted') x.pending++; else x.legacy += toNonNegativeNumber(d.totalValue);
+          g.set(k, x); });
+        return [...g.values()].filter(x => x.docs).sort((a, b) => b.month.localeCompare(a.month) || String(hospName(a.hosp)).localeCompare(String(hospName(b.hosp)), 'th'));
+      }, [list]);
+      const money = (v) => toNonNegativeNumber(v).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+      const detail = cur && draft && (() => {
+        const st = cur.status || 'Completed';
+        const legacy = st === 'Completed'; const cancelled = st === 'Cancelled'; const ro = legacy || cancelled;
+        const hosp = ctx.findHospital(cur.hospital_id) || {};
+        const invsLines = draft.items.filter(it => toNonNegativeNumber(it.received_qty) > 0 && it.disposition === 'stock' && RETURN_FINAL.includes(st));
+        return (
+          <Modal isOpen={true} title={`ใบคืนยา ${cur.id}`} onClose={() => !busy && setOpenId(null)} maxWidth="max-w-[95vw]">
+            <div id="return-detail" className="space-y-3 text-sm">
+              <div className="flex flex-wrap gap-3 items-center"><ReturnStatusBadge doc={cur} /><b>{cur.hospital_name}</b><span>ส่งเมื่อ {formatAppDateTime(cur.created_at)} โดย {cur.created_by}</span>{cur.received_by_name && <span className="text-slate-500">ตรวจรับโดย {cur.received_by_name} {formatAppDateTime(cur.received_at)}</span>}
+                <button onClick={() => printHtmlDocument(buildReturnFormHtml(withOldCodes(cur)))} className="ml-auto px-3 py-1.5 rounded-lg bg-blue-100 text-blue-700 font-bold"><i className="fa-solid fa-print mr-1"></i>พิมพ์</button></div>
+              {cur.note && <div className="text-slate-600">หมายเหตุ รพ.สต.: {cur.note}</div>}
+              {cur.hospital_explanation && <div className="bg-sky-50 border border-sky-200 rounded px-2 py-1">คำชี้แจง รพ.สต.: {cur.hospital_explanation}</div>}
+              {legacy && <div className="bg-slate-50 border rounded px-2 py-1 text-slate-600">ใบระบบเดิม (ก่อน v6.34) — ดูและพิมพ์ได้อย่างเดียว</div>}
+              <div className="overflow-x-auto border rounded-xl"><table id="return-lines" className="w-full text-xs"><thead className="bg-slate-50"><tr>
+                <th className="p-2 text-left">ยา / Lot / EXP</th><th className="p-2">ส่ง</th><th className="p-2">รับจริง</th><th className="p-2">สภาพ</th><th className="p-2">ผลจัดการ</th><th className="p-2 text-left">ส่วนที่ขาด / จับคู่ Lot</th><th className="p-2 text-left">หมายเหตุ</th></tr></thead>
+                <tbody>{draft.items.map((it, i) => { const sf = Math.max(0, toNonNegativeNumber(it.returnQty) - toNonNegativeNumber(it.received_qty)); const drugLots = hospLots.filter(l => String(l.drug_id) === String(it.drugId));
+                  return <tr key={i} className={`border-t ${toNonNegativeNumber(it.returnQty) <= 0 ? 'opacity-40' : ''}`}>
+                    <td className="p-2"><div className="font-bold">{it.name}</div><div className="text-slate-500">Lot {it.lotNo || '-'} · EXP {it.expiryDate || '-'} · บรรจุ {safePackSize(it.packSize)}{it.manual && <span className="ml-1 text-amber-700 font-bold">{it.admin_added ? 'แอดมินเพิ่ม' : 'เพิ่มเอง'}</span>}</div></td>
+                    <td className="p-2"><input type="number" min="0" disabled={ro} value={it.returnQty} onChange={e => patch(i, { returnQty: e.target.value })} className="w-20 border rounded px-1 text-right" /></td>
+                    <td className="p-2"><input type="number" min="0" disabled={ro} value={it.received_qty} onChange={e => patch(i, { received_qty: e.target.value })} className="w-20 border rounded px-1 text-right font-bold" /></td>
+                    <td className="p-2"><select disabled={ro} value={it.condition} onChange={e => patch(i, { condition: e.target.value })} className="border rounded px-1">{Object.entries(RETURN_CONDITIONS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></td>
+                    <td className="p-2"><select disabled={ro} value={it.disposition} onChange={e => patch(i, { disposition: e.target.value })} className="border rounded px-1">{Object.entries(RETURN_DISPOSITIONS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></td>
+                    <td className="p-2 min-w-[16rem]">
+                      {it.manual && <div className="mb-1"><select disabled={ro} value={it.manual_mode === 'match' ? (it.lotDocId || '__m') : (it.manual_mode || '')} onChange={e => { const v = e.target.value; if (v === 'none') patch(i, { manual_mode: 'none', lotDocId: '' }); else if (v === '') patch(i, { manual_mode: '', lotDocId: '' }); else { const l = hospLots.find(x => x.id === v); patch(i, { manual_mode: 'match', lotDocId: v, match_lot_no: safeText(l?.lot_no) }); } }} className="border rounded px-1 max-w-[16rem]">
+                        <option value="">— รายการเพิ่มเอง: เลือก —</option><option value="none">ไม่กระทบสต็อก</option>{drugLots.map(l => <option key={l.id} value={l.id}>จับคู่ {lotLabel(l)}</option>)}</select></div>}
+                      {sf > 0 && (returnLineLinked(it) ? <div className="space-y-1"><div className="text-orange-700 font-bold">ขาด {formatQty(sf, safePackSize(it.packSize))}</div><select disabled={ro} value={it.shortfall_action} onChange={e => patch(i, { shortfall_action: e.target.value })} className="border rounded px-1 max-w-[16rem]">{Object.entries(RETURN_SHORTFALL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
+                        {it.shortfall_action === 'lost' && <input disabled={ro} value={it.shortfall_reason || ''} onChange={e => patch(i, { shortfall_reason: e.target.value })} placeholder="เหตุผล (บังคับ)" className="w-full border rounded px-1" />}</div> : <div className="text-slate-500">ขาด {formatQty(sf, safePackSize(it.packSize))} (ไม่กระทบสต็อก)</div>)}
+                    </td>
+                    <td className="p-2"><input disabled={ro} value={it.receive_note || ''} onChange={e => patch(i, { receive_note: e.target.value })} className="w-40 border rounded px-1" /></td>
+                  </tr>; })}</tbody></table></div>
+              {!ro && <div className="flex flex-wrap items-center gap-2 bg-slate-50 rounded-xl p-2"><span className="font-bold">เพิ่มบรรทัด (จาก Lot ของ รพ.สต.)</span><select id="return-add-lot" value={addLot} onChange={e => setAddLot(e.target.value)} className="border rounded px-1 max-w-md"><option value="">— เลือก Lot —</option>{hospLots.map(l => <option key={l.id} value={l.id}>{lotLabel(l)}</option>)}</select><input id="return-add-qty" type="number" min="0" value={addQty} onChange={e => setAddQty(e.target.value)} placeholder="จำนวน (หน่วยย่อย)" className="w-32 border rounded px-1" /><button onClick={addLine} className="px-3 py-1 rounded bg-slate-700 text-white font-bold">เพิ่ม</button><span className="text-xs text-slate-500">แก้จำนวนส่งเป็น 0 = ตัดบรรทัดออก (คืนยอดให้ รพ.สต.)</span></div>}
+              {!ro && <label className="block font-bold">หมายเหตุการรับ<input id="return-receive-note" value={draft.receive_note} onChange={e => setDraft(d => ({ ...d, receive_note: e.target.value }))} className="mt-1 w-full border rounded-lg px-2 py-1 font-normal" placeholder="บังคับเมื่อ ไม่รับทั้งใบ" /></label>}
+              <div className="flex flex-wrap gap-2">
+                {!ro && <button id="return-receive-go" disabled={busy} onClick={() => receive(false)} className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold disabled:opacity-40">{st === 'Submitted' ? 'บันทึกผลตรวจรับ' : 'บันทึกแก้ไขผลตรวจรับ'}</button>}
+                {st === 'Submitted' && <button id="return-edit-go" disabled={busy} onClick={saveEdit} className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold disabled:opacity-40">บันทึกแก้ไขใบ (ยังรอรับ)</button>}
+                {!ro && <button id="return-reject-go" disabled={busy} onClick={() => receive(true)} className="px-4 py-2 rounded-xl bg-red-100 text-red-700 border border-red-200 font-bold">ไม่รับทั้งใบ</button>}
+                {(RETURN_FINAL.includes(st) || cancelled) && <button id="return-reopen-go" disabled={busy} onClick={() => setStatus('Submitted', 'เปิดกลับเป็นรอรับ', 'STOCK_RETURN_REOPEN')} className="px-4 py-2 rounded-xl bg-amber-100 text-amber-800 border border-amber-300 font-bold">เปิดกลับเป็นรอรับ</button>}
+                {!ro && <span className="flex items-center gap-1"><input id="return-cancel-reason" value={draft.reason} onChange={e => setDraft(d => ({ ...d, reason: e.target.value }))} placeholder="เหตุผลยกเลิก" className="border rounded px-2 py-1" /><button id="return-cancel-go" disabled={busy} onClick={() => setStatus('Cancelled', 'ยกเลิกใบคืน', 'STOCK_RETURN_CANCEL')} className="px-3 py-2 rounded-xl bg-slate-200 font-bold">ยกเลิกใบ</button></span>}
+              </div>
+              <div className="text-xs text-slate-500">ทุกปุ่มปรับ Lot และเครดิตของ รพ.สต. ตามส่วนต่างเท่านั้น (กดซ้ำไม่ตัด/คืนซ้ำ) · ส่วนขาด "คืนยอดให้" = ยอดกลับเข้าคลัง รพ.สต. · "สูญหาย" = ไม่คืนยอด</div>
+              {RETURN_FINAL.includes(st) && <div id="return-invs-box" className="border border-cyan-200 bg-cyan-50 rounded-xl p-3 space-y-2">
+                <div className="font-bold text-cyan-900"><i className="fa-solid fa-keyboard mr-1"></i>ข้อมูลคีย์ใน INVS (คีย์เอง — ระบบไม่เขียน INVS): คืนจาก <b>{hosp.hospital_name || cur.hospital_id}{hosp.invs_dept_id ? ` (คลัง ${hosp.invs_dept_id})` : ''}</b> → <b>คลังยาใหญ่</b></div>
+                {invsLines.length ? <table className="w-full text-xs bg-white"><thead><tr className="bg-cyan-100"><th className="p-1">รหัส</th><th className="p-1 text-left">ชื่อ</th><th className="p-1">Lot</th><th className="p-1">EXP</th><th className="p-1">จำนวน (หน่วยใหญ่)</th><th className="p-1">หน่วยย่อย</th><th className="p-1">มูลค่า</th></tr></thead>
+                  <tbody>{invsLines.map((it, i) => <tr key={i} className="border-t"><td className="p-1 font-mono">{drugCodeLabel(it.drugId, ctx.findDrug(it.drugId)?.old_code)}</td><td className="p-1">{it.name}</td><td className="p-1 text-center">{it.lotNo || '-'}</td><td className="p-1 text-center">{it.expiryDate || '-'}</td><td className="p-1 text-center font-bold">{formatQty(toNonNegativeNumber(it.received_qty), safePackSize(it.packSize))}</td><td className="p-1 text-center">{toNonNegativeNumber(it.received_qty).toLocaleString()}</td><td className="p-1 text-right">{money(returnLineValue(it, it.received_qty))}</td></tr>)}</tbody></table>
+                  : <div className="text-slate-500">ไม่มีรายการที่ "เข้าคลัง"</div>}
+                <div className="flex items-center gap-2"><span className="font-bold">เลขเอกสาร INVS</span><input id="return-invs-no" value={draft.invs_doc_no} onChange={e => setDraft(d => ({ ...d, invs_doc_no: e.target.value }))} className="border rounded px-2 py-1" /><button id="return-invs-save" disabled={busy} onClick={saveInvs} className="px-3 py-1 rounded bg-cyan-700 text-white font-bold">บันทึก</button>{cur.invs_keyed_by_name && <span className="text-xs text-slate-500">โดย {cur.invs_keyed_by_name}</span>}</div>
+              </div>}
+            </div>
+          </Modal>
+        );
+      })();
+
+      return (
+        <div id="return-receive-view" className="bg-white rounded-2xl shadow-sm p-4 lg:p-6 space-y-4 animate-fade-in">
+          <div className="flex flex-wrap items-center gap-2"><h2 className="text-2xl font-bold text-slate-800 mr-auto"><i className="fa-solid fa-box-open text-amber-600 mr-2"></i>รับคืนยา รพ.สต.</h2>
+            <button onClick={() => setTab('list')} className={`px-4 py-2 rounded-xl font-bold ${tab === 'list' ? 'bg-amber-600 text-white' : 'bg-slate-100'}`}>รายการใบคืน</button>
+            <button id="return-tab-summary" onClick={() => setTab('summary')} className={`px-4 py-2 rounded-xl font-bold ${tab === 'summary' ? 'bg-amber-600 text-white' : 'bg-slate-100'}`}>สรุปส่ง / รับจริง</button>
+            <button onClick={load} className="px-3 py-2 rounded-xl bg-slate-100"><i className={`fa-solid fa-rotate ${loading ? 'fa-spin' : ''}`}></i></button></div>
+          {tab === 'list' ? <>
+            <div className="flex flex-wrap gap-2 text-sm">
+              <select id="return-f-status" value={fStatus} onChange={e => setFStatus(e.target.value)} className="border rounded-lg px-2 py-1"><option value="">ทุกสถานะ</option>{Object.entries(RETURN_STATUS).map(([k, v]) => <option key={k} value={k}>{v} ({list.filter(d => (d.status || 'Completed') === k).length})</option>)}</select>
+              <select value={fHosp} onChange={e => setFHosp(e.target.value)} className="border rounded-lg px-2 py-1"><option value="">ทุก รพ.สต.</option>{(ctx.appDb.hospitals || []).map(h => <option key={h.hospital_id} value={String(h.hospital_id)}>{h.hospital_name}</option>)}</select>
+              <select value={fMonth} onChange={e => setFMonth(e.target.value)} className="border rounded-lg px-2 py-1"><option value="">ทุกเดือน</option>{months.map(m => <option key={m} value={m}>{m}</option>)}</select>
+              <input id="return-search" value={q} onChange={e => setQ(e.target.value)} placeholder="ค้นหา เลขที่ / รพ.สต. / ยา / Lot / เลข INVS" className="border rounded-lg px-2 py-1 w-72" />
+            </div>
+            <div className="overflow-x-auto border rounded-xl"><table className="w-full text-sm"><thead className="bg-slate-50"><tr><th className="p-2 text-left">เลขที่</th><th className="p-2 text-left">วันที่</th><th className="p-2 text-left">รพ.สต.</th><th className="p-2">รายการ</th><th className="p-2 text-right">มูลค่าส่ง</th><th className="p-2 text-right">รับจริง</th><th className="p-2">สถานะ</th><th className="p-2">INVS</th><th></th></tr></thead>
+              <tbody>{shown.map(d => <tr key={d._docId} className="border-t hover:bg-slate-50"><td className="p-2 font-bold">{d.id}</td><td className="p-2">{formatAppDateTime(d.created_at)}</td><td className="p-2">{d.hospital_name || hospName(d.hospital_id)}</td><td className="p-2 text-center">{(d.items || []).filter(i => toNonNegativeNumber(i.returnQty) > 0).length}</td>
+                <td className="p-2 text-right">{money(d.totalValue)}</td><td className="p-2 text-right">{RETURN_FINAL.includes(d.status) ? money(d.received_value) : '-'}</td><td className="p-2"><ReturnStatusBadge doc={d} /></td><td className="p-2 text-xs">{d.invs_doc_no || ''}</td>
+                <td className="p-2"><button id={`return-open-${d._docId}`} onClick={() => open(d)} className="px-3 py-1 rounded-lg bg-amber-600 text-white font-bold">{d.status === 'Submitted' ? 'ตรวจรับ' : 'เปิด'}</button></td></tr>)}
+                {!shown.length && <tr><td colSpan="9" className="p-6 text-center text-slate-400">{loading ? 'กำลังโหลด…' : 'ไม่มีใบคืนตามเงื่อนไข'}</td></tr>}</tbody></table></div>
+          </> : <>
+            <div className="flex justify-end"><button onClick={() => downloadCsv(`return_summary_${toYmd(new Date())}.csv`, [['รพ.สต.', 'เดือน', 'จำนวนใบ', 'มูลค่าส่ง', 'มูลค่ารับจริง', 'ส่วนต่าง (ตรวจรับแล้ว)', 'รอรับ (ใบ)', 'ระบบเดิมไม่ได้ตรวจรับ (บาท)'], ...summary.map(x => [hospName(x.hosp), x.month, x.docs, x.sent.toFixed(2), x.received.toFixed(2), (x.sent - x.received - x.legacy).toFixed(2), x.pending, x.legacy.toFixed(2)])])} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold"><i className="fa-solid fa-file-csv mr-1"></i>CSV</button></div>
+            <div className="overflow-x-auto border rounded-xl"><table id="return-summary" className="w-full text-sm"><thead className="bg-slate-50"><tr><th className="p-2 text-left">รพ.สต.</th><th className="p-2">เดือน</th><th className="p-2">ใบ</th><th className="p-2 text-right">มูลค่าส่ง</th><th className="p-2 text-right">รับจริง</th><th className="p-2 text-right">รอรับ</th><th className="p-2 text-right">ระบบเดิม</th></tr></thead>
+              <tbody>{summary.map(x => <tr key={x.hosp + x.month} className="border-t"><td className="p-2">{hospName(x.hosp)}</td><td className="p-2 text-center">{x.month}</td><td className="p-2 text-center">{x.docs}</td><td className="p-2 text-right">{money(x.sent)}</td><td className="p-2 text-right font-bold">{money(x.received)}</td><td className="p-2 text-right">{x.pending || ''}</td><td className="p-2 text-right text-slate-500">{x.legacy ? money(x.legacy) : ''}</td></tr>)}</tbody></table></div>
+            <div className="text-xs text-slate-500">ไม่รวมใบที่ยกเลิก · "รับจริง" นับเฉพาะใบที่ตรวจรับแล้ว · ใบระบบเดิม (ก่อน v6.34) ไม่มีผลตรวจรับ</div>
+          </>}
+          {detail}
         </div>
       );
     };
@@ -12565,6 +12846,7 @@ const AdminConfigView = ({ ctx }) => {
               {currentUser?.role === 'admin' && <button onClick={() => requestView('substock_sync')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='substock_sync'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-warehouse w-6 text-center mr-2"></i> คลังย่อย รพ.สต. → INVS</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('research_export')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='research_export'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-file-zipper w-6 text-center mr-2"></i> ส่งออกข้อมูลวิจัย</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('rb301_audit')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='rb301_audit'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-file-circle-check w-6 text-center mr-2"></i> ตรวจไฟล์ รบ.301</button>}
+              {currentUser?.role === 'admin' && <button onClick={() => requestView('return_receive')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='return_receive'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-box-open w-6 text-center mr-2"></i> รับคืนยา รพ.สต.</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('stock_survey')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='stock_survey'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-clipboard-list w-6 text-center mr-2"></i> สำรวจคงคลัง</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('mr_pool')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='mr_pool'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-boxes-stacked w-6 text-center mr-2"></i> กองMR</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('line_console')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='line_console'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-brands fa-line w-6 text-center mr-2"></i> LINE Console</button>}
@@ -12600,6 +12882,7 @@ const AdminConfigView = ({ ctx }) => {
               {currentView === 'line_console' && currentUser?.role === 'admin' && <LineConsoleView ctx={ctx} />}
               {currentView === 'mr_pool' && currentUser?.role === 'admin' && <MrPoolView ctx={ctx} />}
               {currentView === 'stock_survey' && currentUser?.role === 'admin' && <StockSurveyView ctx={ctx} />}
+              {currentView === 'return_receive' && currentUser?.role === 'admin' && <ReturnReceiveView ctx={ctx} />}
               {currentView === 'rb301_audit' && currentUser?.role === 'admin' && <Rb301AuditView ctx={ctx} />}
               {currentView === 'research_export' && currentUser?.role === 'admin' && <ResearchExportView ctx={ctx} />}
               {currentView === 'substock_sync' && currentUser?.role === 'admin' && <SubstockSyncView ctx={ctx} />}

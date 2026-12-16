@@ -1,5 +1,5 @@
 rules_version = '2';
-// Sawee Rxfill Firestore Rules v6.28 (หัวหน้าหน่วยงาน master_depts.head_*) · v6.27 (กองMR · หน่วยสะดวกห้องยา) · v6.22 (ใบหน่วยงานพิมพ์แล้วล็อกยอด) · v6.17 (pick_slips slip จัดยา) · v6.16 (จ่ายล่วงหน้า รับแล้ว) · v6.14 (คลังห้องยาแยก lot) · v6.9 (LINE แจ้งเตือน · เบิกยาด่วน · แก้ Lot/EXP) · v6.8 (LINE link) · v6.6.4 — v6.5 + ผู้ลงนามท้ายใบ (sign_people ภายใน / sign_names รพ.สต.) แก้ได้ทุกสถานะ
+// Sawee Rxfill Firestore Rules v6.34 (รับคืนยา stock_returns Submitted/ยกเลิก/ชี้แจง) · v6.28 (หัวหน้าหน่วยงาน master_depts.head_*) · v6.27 (กองMR · หน่วยสะดวกห้องยา) · v6.22 (ใบหน่วยงานพิมพ์แล้วล็อกยอด) · v6.17 (pick_slips slip จัดยา) · v6.16 (จ่ายล่วงหน้า รับแล้ว) · v6.14 (คลังห้องยาแยก lot) · v6.9 (LINE แจ้งเตือน · เบิกยาด่วน · แก้ Lot/EXP) · v6.8 (LINE link) · v6.6.4 — v6.5 + ผู้ลงนามท้ายใบ (sign_people ภายใน / sign_names รพ.สต.) แก้ได้ทุกสถานะ
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -277,13 +277,29 @@ service cloud.firestore {
     match /stock_returns/{docId} {
       allow read: if isAdmin() || ownsHospital(resource.data.hospital_id);
 
+      // v6.34 ใบคืนใหม่ = Submitted (รอคลังตรวจรับ) · ตรวจรับ/แก้ไข = แอดมิน
       allow create: if isAdmin()
                     || (ownsHospital(request.resource.data.hospital_id)
-                        && request.resource.data.status == 'Completed'
+                        && request.resource.data.status == 'Submitted'
                         && request.resource.data.created_by_uid == request.auth.uid
                         && request.resource.data.totalValue is number);
 
-      allow update, delete: if isAdmin();
+      allow update: if isAdmin()
+                    // รพ.สต. ยกเลิกใบของตัวเองที่ยังรอรับ (ระบบคืน lot/เครดิตในรายการเดียวกัน)
+                    || (ownsHospital(resource.data.hospital_id)
+                        && resource.data.status == 'Submitted'
+                        && request.resource.data.status == 'Cancelled'
+                        && request.resource.data.hospital_id == resource.data.hospital_id
+                        && request.resource.data.created_by_uid == resource.data.created_by_uid
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                          'status', 'items', 'totalValue', 'received_value', 'cancelled_at', 'cancelled_by_uid',
+                          'cancelled_by_name', 'cancel_reason', 'updated_at']))
+                    // รพ.สต. ชี้แจงผลตรวจรับ
+                    || (ownsHospital(resource.data.hospital_id)
+                        && resource.data.status in ['Received', 'Partial', 'Rejected']
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                          'hospital_explanation', 'hospital_explanation_at', 'hospital_explanation_by_name', 'updated_at']));
+      allow delete: if isAdmin();
     }
 
     match /audit_logs/{docId} {

@@ -310,3 +310,4 @@
 - ตัวเลือก `#print-subunit` (ค่าเริ่มต้นเปิด) = ยอดใช้/ยอดเหลือ เป็น **หน่วยเต็ม (จำนวนแพ็ก)** จำนวนเต็ม — ยอดใช้ปัดขึ้น ยอดเหลือปัดลง · ปิด = แบบเดิม 3(25)
 - แถวหัวหมวด (`.items .grp td`) ตัวใหญ่ 12.5px พื้นเทา #e6e6e6 พิมพ์ออก
 - ลำดับหมวด: `config/type_order` {order:[type_id]} · แอดมินจัดที่ จัดการฐานข้อมูล → หมวดหมู่ยา (`TypeOrderBox` `#type-order-box`) · shared.js `compareTypeKeys`/`loadTypeOrder` ใช้ใน `buildInternalReqFormHtml` (ใบห้องยา+หน่วยงาน) · หมวดที่ไม่อยู่ในลำดับต่อท้ายตามเลข
+- หน้าตรวจก่อนส่ง INVS ใบ รพ.สต. (ViewReqView modal): รายการเรียงแบบใบเบิก (หมวด → ตำแหน่ง ตามตารางในหน้า, `sortPreflightLikeForm`) แทนลำดับชื่อจาก Bridge · รายการส่ง INVS เพิ่มต่อท้าย · tests/v612.js

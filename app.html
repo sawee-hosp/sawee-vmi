@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.35.0"></script>
+  <script src="shared.js?v=6.36.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.35.0';
+      var need = '6.36.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -2020,6 +2020,181 @@ const ReturnDrugView = ({ ctx }) => {
       if (!n) return null;
       return <button id="return-pending-badge" onClick={() => ctx.setCurrentView('return_receive')} className="w-full text-left bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-5 py-3 font-bold hover:bg-amber-100"><i className="fa-solid fa-box-open mr-2"></i>ใบคืนยา รพ.สต. รอตรวจรับ <span className="bg-amber-500 text-white rounded-full px-2 py-0.5 ml-1">{n}</span> ใบ — กดเพื่อไปหน้ารับคืนยา</button>;
     };
+    // ===== v6.36 3.5 บันทึกยาขาด (รพ.สต. บันทึกของตัวเอง · แอดมินทุกแห่ง) — ห้ามเก็บชื่อ/HN/เลขบัตรผู้ป่วย
+    const ShortageLogView = ({ ctx }) => {
+      const isAdmin = ctx.currentUser.role === 'admin';
+      const myHosp = String(ctx.currentUser.hospital_id || '');
+      const [rows, setRows] = useState([]);
+      const [loading, setLoading] = useState(false);
+      const [reload, setReload] = useState(0);
+      const [fHosp, setFHosp] = useState('');
+      const [fMonth, setFMonth] = useState('');
+      const [form, setForm] = useState(null);
+      const [saving, setSaving] = useState(false);
+      const hospName = (h) => (ctx.appDb.hospitals || []).find(x => String(x.hospital_id) === String(h))?.hospital_name || h;
+      const drugOf = (id) => (ctx.appDb.drugs || []).find(d => String(d.drug_id) === String(id));
+      useEffect(() => {
+        let alive = true; setLoading(true);
+        const q = isAdmin ? db.collection('drug_shortages') : db.collection('drug_shortages').where('hospitalId', '==', myHosp);
+        q.get().then(sn => { if (alive) setRows(sn.docs.map(d => ({ _id: d.id, ...d.data() })).sort((a, b) => String(b.start_ymd || '').localeCompare(String(a.start_ymd || '')))); })
+          .catch(e => ctx.showToast('โหลดบันทึกยาขาดไม่สำเร็จ: ' + (e?.message || e), 'error')).finally(() => alive && setLoading(false));
+        return () => { alive = false; };
+      }, [reload]);
+      const empty = () => ({ hospitalId: isAdmin ? (fHosp || '') : myHosp, drugId: '', start_ymd: toYmd(new Date()), days_short: 1, patient_impact: '', impact_note: '', action_taken: '', action_note: '', note: '' });
+      const parIds = useMemo(() => new Set((ctx.appDb.parLevels || []).filter(p => String(p.hospital_id) === String(form?.hospitalId || myHosp)).map(p => String(p.drug_id))), [ctx.appDb.parLevels, form?.hospitalId]);
+      const drugChoices = useMemo(() => (ctx.appDb.drugs || []).filter(d => String(d.type) !== '6' && (!parIds.size || parIds.has(String(d.drug_id)))), [ctx.appDb.drugs, parIds]);
+      const errs = form ? shortageErrors({ ...form, days_short: form.days_short === '' ? NaN : Number(form.days_short) }) : [];
+      const setF = (patch) => setForm(f => ({ ...f, ...patch }));
+      const save = async () => {
+        if (!form || errs.length || saving) return;
+        setSaving(true);
+        try {
+          const drug = drugOf(form.drugId);
+          const data = { hospitalId: String(form.hospitalId), hospital_name: safeText(hospName(form.hospitalId)), drugId: String(form.drugId), drug_name: safeText(drug?.drug_name || form.drug_name || form.drugId),
+            start_ymd: form.start_ymd, days_short: Number(form.days_short), patient_impact: form.patient_impact, impact_note: safeText(form.impact_note).trim().slice(0, 300),
+            action_taken: form.action_taken, action_note: safeText(form.action_note).trim().slice(0, 300), note: safeText(form.note).trim().slice(0, 300), status: 'Active',
+            updated_at: firebase.firestore.FieldValue.serverTimestamp(), updated_by_uid: ctx.currentUser.uid, updated_by_name: safeText(ctx.currentUser.name) };
+          let id = form._id;
+          if (id) await db.collection('drug_shortages').doc(id).update(data);
+          else { const ref = db.collection('drug_shortages').doc(); id = ref.id; await ref.set({ ...data, created_by_uid: ctx.currentUser.uid, created_by_name: safeText(ctx.currentUser.name), created_at: firebase.firestore.FieldValue.serverTimestamp() }); }
+          await writeAuditLog(ctx.currentUser, form._id ? 'DRUG_SHORTAGE_UPDATE' : 'DRUG_SHORTAGE_CREATE', 'drug_shortages', id, { hospital_id: data.hospitalId, drug_id: data.drugId, start_ymd: data.start_ymd, days_short: data.days_short }).catch(() => {});
+          ctx.showToast('บันทึกยาขาดแล้ว'); setForm(null); setReload(x => x + 1);
+        } catch (e) { ctx.showToast('บันทึกไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+        finally { setSaving(false); }
+      };
+      const cancel = (r) => ctx.setConfirmDialog({ title: 'ยกเลิกบันทึกยาขาด?', message: `${r.drug_name} เริ่มขาด ${r.start_ymd} (${r.days_short} วัน)`, icon: 'fa-ban', confirmText: 'ยกเลิกบันทึก',
+        onConfirm: async () => {
+          try {
+            await db.collection('drug_shortages').doc(r._id).update({ status: 'Cancelled', cancelled_at: firebase.firestore.FieldValue.serverTimestamp(), cancelled_by_name: safeText(ctx.currentUser.name), updated_at: firebase.firestore.FieldValue.serverTimestamp(), updated_by_uid: ctx.currentUser.uid, updated_by_name: safeText(ctx.currentUser.name) });
+            await writeAuditLog(ctx.currentUser, 'DRUG_SHORTAGE_CANCEL', 'drug_shortages', r._id, { hospital_id: r.hospitalId, drug_id: r.drugId }).catch(() => {});
+            ctx.showToast('ยกเลิกแล้ว'); setReload(x => x + 1);
+          } catch (e) { ctx.showToast('ยกเลิกไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+        } });
+      const shown = rows.filter(r => (!fHosp || String(r.hospitalId) === fHosp) && (!fMonth || String(r.start_ymd || '').startsWith(fMonth)));
+      const hospitals = (ctx.appDb.hospitals || []).slice().sort((a, b) => safeText(a.hospital_name).localeCompare(safeText(b.hospital_name), 'th'));
+      return (
+        <div className="space-y-4" id="shortage-view">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-2xl font-black text-slate-800"><i className="fa-solid fa-triangle-exclamation text-rose-500 mr-2"></i>บันทึกยาขาด</h2>
+            <button id="shortage-new" onClick={() => setForm(empty())} className="ml-auto px-4 py-2 rounded-xl bg-rose-600 text-white font-bold"><i className="fa-solid fa-plus mr-1"></i>บันทึกยาขาด</button>
+          </div>
+          <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-sm text-rose-900"><i className="fa-solid fa-user-shield mr-1"></i><b>ห้ามใส่ชื่อ HN หรือเลขบัตรผู้ป่วย</b> — บันทึกเฉพาะ วันที่ ยา จำนวนวันที่ขาด ผลต่อผู้ป่วย และการแก้ไข (ระบบบล็อกข้อความที่มีตัวเลขยาวหรือคำนำหน้าชื่อ)</div>
+          <div className="flex flex-wrap gap-2 items-center text-sm">
+            {isAdmin && <select id="shortage-f-hosp" value={fHosp} onChange={e => setFHosp(e.target.value)} className="border rounded-lg px-2 py-1"><option value="">ทุก รพ.สต.</option>{hospitals.map(h => <option key={h.hospital_id} value={h.hospital_id}>{h.hospital_name}</option>)}</select>}
+            <input type="month" value={fMonth} onChange={e => setFMonth(e.target.value)} className="border rounded-lg px-2 py-1" />
+            {fMonth && <button onClick={() => setFMonth('')} className="text-xs text-slate-500 underline">ทุกเดือน</button>}
+            <span className="ml-auto text-slate-500">{loading ? 'กำลังโหลด...' : `${shown.filter(r => r.status !== 'Cancelled').length} รายการ`}</span>
+          </div>
+          <div className="bg-white border rounded-2xl overflow-auto">
+            <table className="w-full text-sm" id="shortage-table"><thead className="bg-slate-100 text-xs"><tr>
+              <th className="p-2 text-left">วันที่เริ่มขาด</th>{isAdmin && <th className="p-2 text-left">รพ.สต.</th>}<th className="p-2 text-left">ยา</th><th className="p-2 text-right">วันที่ขาด</th><th className="p-2 text-left">ผลต่อผู้ป่วย</th><th className="p-2 text-left">การแก้ไข</th><th className="p-2 text-left">ผู้บันทึก</th><th className="p-2"></th></tr></thead>
+              <tbody>{shown.map(r => { const off = r.status === 'Cancelled';
+                return <tr key={r._id} className={`border-t shortage-row ${off ? 'text-slate-400 line-through' : ''}`} data-id={r._id}>
+                  <td className="p-2 whitespace-nowrap">{r.start_ymd}</td>{isAdmin && <td className="p-2">{r.hospital_name || hospName(r.hospitalId)}</td>}
+                  <td className="p-2 font-semibold">{r.drug_name} <span className="text-[10px] text-slate-400 font-mono">{r.drugId}</span></td>
+                  <td className="p-2 text-right font-bold">{toNonNegativeNumber(r.days_short)}</td>
+                  <td className="p-2">{SHORTAGE_IMPACTS[r.patient_impact] || r.patient_impact}{r.impact_note ? <div className="text-xs text-slate-500">{r.impact_note}</div> : null}</td>
+                  <td className="p-2">{SHORTAGE_ACTIONS[r.action_taken] || r.action_taken}{r.action_note ? <div className="text-xs text-slate-500">{r.action_note}</div> : null}</td>
+                  <td className="p-2 text-xs text-slate-500">{r.created_by_name}{off && <div>ยกเลิกโดย {r.cancelled_by_name}</div>}</td>
+                  <td className="p-2 whitespace-nowrap">{!off && <><button onClick={() => setForm({ ...empty(), ...r })} className="shortage-edit px-2 py-1 rounded border text-xs font-bold mr-1">แก้ไข</button><button onClick={() => cancel(r)} className="shortage-cancel px-2 py-1 rounded border border-red-200 text-red-600 text-xs font-bold">ยกเลิก</button></>}</td>
+                </tr>; })}
+                {!shown.length && <tr><td colSpan="8" className="p-6 text-center text-slate-400">{loading ? 'กำลังโหลด...' : 'ยังไม่มีบันทึกยาขาด'}</td></tr>}</tbody></table>
+          </div>
+          {form && <Modal isOpen onClose={() => setForm(null)} title={form._id ? 'แก้ไขบันทึกยาขาด' : 'บันทึกยาขาด'} maxWidth="max-w-2xl">
+            <div className="space-y-3 text-sm" id="shortage-form">
+              {isAdmin && <label className="block"><span className="font-bold">รพ.สต.</span><select id="shortage-hosp" value={form.hospitalId} onChange={e => setF({ hospitalId: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 mt-1"><option value="">— เลือก —</option>{hospitals.map(h => <option key={h.hospital_id} value={h.hospital_id}>{h.hospital_name}</option>)}</select></label>}
+              <label className="block"><span className="font-bold">ยา</span>
+                <input id="shortage-drug" list="shortage-drugs" value={form.drugId} onChange={e => setF({ drugId: e.target.value.trim() })} placeholder="พิมพ์รหัสหรือชื่อยา แล้วเลือก" className="w-full border rounded-lg px-2 py-1.5 mt-1" />
+                <datalist id="shortage-drugs">{drugChoices.map(d => <option key={d.drug_id} value={d.drug_id}>{d.drug_name}</option>)}</datalist>
+                {form.drugId && <div className="text-xs mt-1 text-slate-600">{drugOf(form.drugId)?.drug_name || <span className="text-red-600">ไม่พบรหัสยานี้</span>}</div>}</label>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block"><span className="font-bold">วันที่เริ่มขาด</span><input id="shortage-start" type="date" max={toYmd(new Date())} value={form.start_ymd} onChange={e => setF({ start_ymd: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 mt-1" /></label>
+                <label className="block"><span className="font-bold">จำนวนวันที่ขาด</span><input id="shortage-days" type="number" min="0" max="366" value={form.days_short} onChange={e => setF({ days_short: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 mt-1" /></label>
+              </div>
+              <label className="block"><span className="font-bold">ผลต่อผู้ป่วย</span><select id="shortage-impact" value={form.patient_impact} onChange={e => setF({ patient_impact: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 mt-1"><option value="">— เลือก —</option>{Object.entries(SHORTAGE_IMPACTS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
+                <input id="shortage-impact-note" value={form.impact_note} maxLength={300} onChange={e => setF({ impact_note: e.target.value })} placeholder="รายละเอียด (ไม่ระบุตัวผู้ป่วย) เช่น ผู้ป่วยเบาหวาน 3 ราย ต้องนัดมารับใหม่" className="w-full border rounded-lg px-2 py-1.5 mt-1" /></label>
+              <label className="block"><span className="font-bold">การแก้ไข</span><select id="shortage-action" value={form.action_taken} onChange={e => setF({ action_taken: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 mt-1"><option value="">— เลือก —</option>{Object.entries(SHORTAGE_ACTIONS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
+                <input id="shortage-action-note" value={form.action_note} maxLength={300} onChange={e => setF({ action_note: e.target.value })} placeholder="รายละเอียดการแก้ไข" className="w-full border rounded-lg px-2 py-1.5 mt-1" /></label>
+              <label className="block"><span className="font-bold">หมายเหตุ</span><input id="shortage-note" value={form.note} maxLength={300} onChange={e => setF({ note: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 mt-1" /></label>
+              {errs.length > 0 && <ul id="shortage-errors" className="text-xs text-red-600 list-disc ml-5">{errs.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+              <div className="flex justify-end gap-2"><button onClick={() => setForm(null)} className="px-4 py-2 rounded-xl bg-slate-100 font-bold">ปิด</button>
+                <button id="shortage-save" onClick={save} disabled={!!errs.length || saving || !drugOf(form.drugId)} className="px-5 py-2 rounded-xl bg-rose-600 text-white font-bold disabled:opacity-40">{saving ? 'กำลังบันทึก...' : 'บันทึก'}</button></div>
+            </div>
+          </Modal>}
+        </div>
+      );
+    };
+
+    // ===== v6.36 3.6 รายงานควบคุมการเบิก (แอดมิน · อ่านอย่างเดียว)
+    const ControlReportView = ({ ctx }) => {
+      const now = new Date();
+      const toInit = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
+      const f0 = new Date(now.getFullYear(), now.getMonth() - 5, 1);
+      const [from, setFrom] = useState(f0.getFullYear() + '-' + String(f0.getMonth() + 1).padStart(2, '0'));
+      const [to, setTo] = useState(toInit);
+      const [hosp, setHosp] = useState('');
+      const [tab, setTab] = useState('hosp');
+      const [shortages, setShortages] = useState([]);
+      const [counts, setCounts] = useState([]);
+      const [loading, setLoading] = useState(true);
+      useEffect(() => {
+        let alive = true;
+        Promise.all([db.collection('drug_shortages').get(), db.collection('vmi_stock_counts').get()])
+          .then(([a, b]) => { if (!alive) return; setShortages(a.docs.map(d => ({ _id: d.id, ...d.data() }))); setCounts(b.docs.map(d => ({ id: d.id, ...d.data() }))); })
+          .catch(e => ctx.showToast('โหลดข้อมูลรายงานไม่สำเร็จ: ' + (e?.message || e), 'error')).finally(() => alive && setLoading(false));
+        return () => { alive = false; };
+      }, []);
+      const keyOf = (s) => { const [y, m] = String(s || '').split('-').map(Number); return y * 100 + m; };
+      const drugsMap = useMemo(() => new Map((ctx.appDb.drugs || []).map(d => [String(d.drug_id), d])), [ctx.appDb.drugs]);
+      const rep = useMemo(() => controlReport(ctx.appDb.requisitions || [], shortages, counts, { fromKey: keyOf(from), toKey: keyOf(to), hospitalId: hosp, drugs: drugsMap }), [ctx.appDb.requisitions, shortages, counts, from, to, hosp, drugsMap]);
+      const hospName = (h) => (ctx.appDb.hospitals || []).find(x => String(x.hospital_id) === String(h))?.hospital_name || h;
+      const money = (v) => toSafeNumber(v).toLocaleString('th-TH', { maximumFractionDigits: 0 });
+      const r2 = (v) => v === null || v === undefined ? '-' : v.toFixed(2);
+      const mosTxt = (v, none) => v === null ? (none ? 'ไม่มียอดนับ' : '-') : v.toFixed(1);
+      const reasonsTxt = (o) => Object.entries(o || {}).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k === 'none' ? 'ไม่ระบุ' : (OVER_REASONS[k] || k)} ${n}`).join(' · ');
+      const hRows = rep.byHosp.slice().sort((a, b) => safeText(hospName(a.hospitalId)).localeCompare(safeText(hospName(b.hospitalId)), 'th'));
+      const dRows = rep.byDrug.filter(d => d.dispQty > 0 || d.useQty > 0 || d.shortN > 0).sort((a, b) => (b.overN - a.overN) || (b.shortN - a.shortN) || a.name.localeCompare(b.name, 'th'));
+      const exportCsv = () => {
+        const head = tab === 'hosp'
+          ? [['รพ.สต.', 'ใบเบิก', 'มูลค่าเบิก', 'มูลค่าใช้จริง (รบ.301)', 'เบิก/ใช้', 'ขอเพิ่ม (รายการ)', 'มูลค่าขอเพิ่ม', 'เหตุผลขอเพิ่ม', 'ยาขาด (ครั้ง)', 'ยาขาด (วัน)', 'เดือนคงคลัง (นับจริง)', 'ยาที่มียอดนับ', 'ยาที่ไม่มียอดนับ']].concat(hRows.map(x => [hospName(x.hospitalId), x.reqs, Math.round(x.dispVal), Math.round(x.useVal), r2(x.ratio), x.overN, Math.round(x.overVal), reasonsTxt(x.overByReason), x.shortN, x.shortDays, x.mos === null ? '' : x.mos.toFixed(2), x.countedDrugs, x.noCountDrugs]))
+          : [['รหัส', 'ยา', 'เบิก (หน่วยย่อย)', 'ใช้จริง (หน่วยย่อย)', 'เบิก/ใช้', 'ขอเพิ่ม (ครั้ง)', 'ยอดขอเพิ่ม', 'เหตุผลขอเพิ่ม', 'ยาขาด (ครั้ง)', 'ยาขาด (วัน)', 'เดือนคงคลัง (นับจริง)', 'รพ.สต. ที่มียอดนับ', 'รพ.สต. ที่ไม่มียอดนับ']].concat(dRows.map(x => [x.drugId, x.name, x.dispQty, x.useQty, r2(x.ratio), x.overN, x.overQty, reasonsTxt(x.overByReason), x.shortN, x.shortDays, x.mos === null ? '' : x.mos.toFixed(2), x.countedHosps, x.noCountHosps]));
+        downloadCsv(`control_report_${tab}_${from}_${to}.csv`, head);
+      };
+      const hospitals = (ctx.appDb.hospitals || []).slice().sort((a, b) => safeText(a.hospital_name).localeCompare(safeText(b.hospital_name), 'th'));
+      const bad = (v) => v !== null && (v > 1.5 || v < 0.5);
+      return (
+        <div className="space-y-4" id="control-report">
+          <h2 className="text-2xl font-black text-slate-800"><i className="fa-solid fa-scale-balanced text-indigo-500 mr-2"></i>รายงานควบคุมการเบิก</h2>
+          <div className="flex flex-wrap gap-2 items-center text-sm bg-white border rounded-xl p-3">
+            <span className="font-bold">รอบเบิก</span><input id="cr-from" type="month" value={from} onChange={e => setFrom(e.target.value)} className="border rounded-lg px-2 py-1" /><span>ถึง</span><input id="cr-to" type="month" value={to} onChange={e => setTo(e.target.value)} className="border rounded-lg px-2 py-1" />
+            <select id="cr-hosp" value={hosp} onChange={e => setHosp(e.target.value)} className="border rounded-lg px-2 py-1"><option value="">ทุก รพ.สต.</option>{hospitals.map(h => <option key={h.hospital_id} value={h.hospital_id}>{h.hospital_name}</option>)}</select>
+            <div className="flex gap-1 ml-2">{[['hosp', 'ราย รพ.สต.'], ['drug', 'รายยา']].map(([k, t]) => <button key={k} id={`cr-tab-${k}`} onClick={() => setTab(k)} className={`px-3 py-1 rounded-lg font-bold ${tab === k ? 'bg-indigo-600 text-white' : 'bg-slate-100'}`}>{t}</button>)}</div>
+            <button id="cr-csv" onClick={exportCsv} className="ml-auto px-3 py-1 rounded-lg border font-bold"><i className="fa-solid fa-file-csv mr-1"></i>CSV</button>
+          </div>
+          <div className="text-xs text-slate-500 bg-slate-50 border rounded-xl p-3 space-y-1">
+            <div>ช่วง {rep.months} เดือน · ไม่นับใบยกเลิก/ร่าง/ส่งกลับ · ไม่รวมวัคซีน · เบิก = จ่าย + ใบ ฉ · ใช้จริง = ยอดใช้ รบ.301 · เบิก/ใช้ เกิน 1.5 หรือต่ำกว่า 0.5 = สีแดง</div>
+            <div><b>เดือนคงคลัง</b> = ยอดนับจริงล่าสุด (ผลตรวจนับ หรือคงเหลือจริงที่กรอกในใบเบิก) ÷ ยอดใช้เฉลี่ยต่อเดือน — คิดเฉพาะยาที่มียอดนับจริง (ไม่ใช้ยอดสมมติ/ยอดระบบ)</div>
+            {loading && <div>กำลังโหลดบันทึกยาขาด/ผลตรวจนับ...</div>}
+          </div>
+          <div className="bg-white border rounded-2xl overflow-auto">
+            {tab === 'hosp' ? <table className="w-full text-sm" id="cr-table-hosp"><thead className="bg-slate-100 text-xs"><tr><th className="p-2 text-left">รพ.สต.</th><th className="p-2 text-right">ใบ</th><th className="p-2 text-right">มูลค่าเบิก</th><th className="p-2 text-right">มูลค่าใช้จริง</th><th className="p-2 text-right">เบิก/ใช้</th><th className="p-2 text-right">ขอเพิ่ม</th><th className="p-2 text-left">เหตุผลขอเพิ่ม</th><th className="p-2 text-right">ยาขาด (ครั้ง/วัน)</th><th className="p-2 text-right">เดือนคงคลัง</th><th className="p-2 text-right">ยาไม่มียอดนับ</th></tr></thead>
+              <tbody>{hRows.map(x => <tr key={x.hospitalId} className="border-t cr-row" data-id={x.hospitalId}>
+                <td className="p-2 font-semibold">{hospName(x.hospitalId)}</td><td className="p-2 text-right">{x.reqs}</td><td className="p-2 text-right">{money(x.dispVal)}</td><td className="p-2 text-right">{money(x.useVal)}</td>
+                <td className={`p-2 text-right font-bold cr-ratio ${bad(x.ratio) ? 'text-red-600' : ''}`}>{r2(x.ratio)}</td>
+                <td className="p-2 text-right">{x.overN} <span className="text-xs text-slate-400">(฿{money(x.overVal)})</span></td><td className="p-2 text-xs cr-reasons">{reasonsTxt(x.overByReason) || '-'}</td>
+                <td className="p-2 text-right cr-short">{x.shortN} / {x.shortDays}</td><td className="p-2 text-right font-bold cr-mos">{mosTxt(x.mos, true)}</td><td className="p-2 text-right text-slate-500">{x.noCountDrugs}</td></tr>)}
+                {!hRows.length && <tr><td colSpan="10" className="p-6 text-center text-slate-400">ไม่มีข้อมูลในช่วงนี้</td></tr>}</tbody></table>
+            : <table className="w-full text-sm" id="cr-table-drug"><thead className="bg-slate-100 text-xs"><tr><th className="p-2 text-left">ยา</th><th className="p-2 text-right">เบิก</th><th className="p-2 text-right">ใช้จริง</th><th className="p-2 text-right">เบิก/ใช้</th><th className="p-2 text-right">ขอเพิ่ม</th><th className="p-2 text-left">เหตุผลขอเพิ่ม</th><th className="p-2 text-right">ยาขาด (ครั้ง/วัน)</th><th className="p-2 text-right">เดือนคงคลัง</th><th className="p-2 text-right">รพ.สต. ไม่มียอดนับ</th></tr></thead>
+              <tbody>{dRows.map(x => <tr key={x.drugId} className="border-t cr-row" data-id={x.drugId}>
+                <td className="p-2 font-semibold">{x.name} <span className="text-[10px] text-slate-400 font-mono">{x.drugId}</span></td><td className="p-2 text-right">{formatQty(x.dispQty, x.pack)}</td><td className="p-2 text-right">{formatQty(x.useQty, x.pack)}</td>
+                <td className={`p-2 text-right font-bold cr-ratio ${bad(x.ratio) ? 'text-red-600' : ''}`}>{r2(x.ratio)}</td><td className="p-2 text-right">{x.overN}</td><td className="p-2 text-xs cr-reasons">{reasonsTxt(x.overByReason) || '-'}</td>
+                <td className="p-2 text-right cr-short">{x.shortN} / {x.shortDays}</td><td className="p-2 text-right font-bold cr-mos">{mosTxt(x.mos, x.countedHosps === 0)}</td><td className="p-2 text-right text-slate-500">{x.noCountHosps}</td></tr>)}
+                {!dRows.length && <tr><td colSpan="9" className="p-6 text-center text-slate-400">ไม่มีข้อมูลในช่วงนี้</td></tr>}</tbody></table>}
+          </div>
+        </div>
+      );
+    };
+
     const ReturnReceiveView = ({ ctx }) => {
       const [list, setList] = useState([]);
       const [loading, setLoading] = useState(false);
@@ -12973,6 +13148,7 @@ const AdminConfigView = ({ ctx }) => {
               <button onClick={() => requestView('drug_history')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='drug_history'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-chart-line w-6 text-center mr-2"></i> ประวัติการใช้ยา</button>
               {['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <button onClick={() => requestView('my_stock')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='my_stock'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-boxes-stacked w-6 text-center mr-2"></i> {normalizeUserRole(currentUser?.role)==='admin'?'คลังยา รพ.สต.':'ชั้นยาของฉัน'}</button>}
               {['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <button onClick={() => requestView('emergency_req')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='emergency_req'?'bg-red-600 text-white shadow-lg shadow-red-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-truck-medical w-6 text-center mr-2"></i> เบิกยาฉุกเฉิน (ใบ ฉ)</button>}
+              {['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <button id="nav-shortage" onClick={() => requestView('shortage_log')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='shortage_log'?'bg-rose-600 text-white shadow-lg shadow-rose-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-triangle-exclamation w-6 text-center mr-2"></i> บันทึกยาขาด</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('internal_queue')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='internal_queue'?'bg-teal-600 text-white shadow-lg shadow-teal-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-list-ol w-6 text-center mr-2"></i> คิวใบเบิกภายใน รพ.{appDb.internalPendingCount ? <span className="ml-auto text-[11px] bg-amber-400 text-slate-900 rounded-full px-2 py-0.5">{appDb.internalPendingCount}</span> : null}</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('alloc_board')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='alloc_board'?'bg-teal-600 text-white shadow-lg shadow-teal-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-scale-balanced w-6 text-center mr-2"></i> กระดานจัดสรรยา</button>}
               {currentUser?.role === 'admin' && <a href="internal.html" className="w-full text-left p-4 rounded-xl font-bold transition flex items-center hover:bg-slate-800 text-slate-300"><i className="fa-solid fa-prescription-bottle-medical w-6 text-center mr-2"></i> เบิกยาห้องยา/หน่วยงาน</a>}
@@ -12984,6 +13160,7 @@ const AdminConfigView = ({ ctx }) => {
               {currentUser?.role === 'admin' && <button onClick={() => requestView('research_export')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='research_export'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-file-zipper w-6 text-center mr-2"></i> ส่งออกข้อมูลวิจัย</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('rb301_audit')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='rb301_audit'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-file-circle-check w-6 text-center mr-2"></i> ตรวจไฟล์ รบ.301</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('return_receive')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='return_receive'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-box-open w-6 text-center mr-2"></i> รับคืนยา รพ.สต.</button>}
+              {currentUser?.role === 'admin' && <button id="nav-control-report" onClick={() => requestView('control_report')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='control_report'?'bg-indigo-600 text-white shadow-lg shadow-indigo-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-scale-balanced w-6 text-center mr-2"></i> รายงานควบคุมการเบิก</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('stock_survey')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='stock_survey'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-clipboard-list w-6 text-center mr-2"></i> สำรวจคงคลัง</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('mr_pool')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='mr_pool'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-boxes-stacked w-6 text-center mr-2"></i> กองMR</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('line_console')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='line_console'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-brands fa-line w-6 text-center mr-2"></i> LINE Console</button>}
@@ -13020,6 +13197,8 @@ const AdminConfigView = ({ ctx }) => {
               {currentView === 'mr_pool' && currentUser?.role === 'admin' && <MrPoolView ctx={ctx} />}
               {currentView === 'stock_survey' && currentUser?.role === 'admin' && <StockSurveyView ctx={ctx} />}
               {currentView === 'return_receive' && currentUser?.role === 'admin' && <ReturnReceiveView ctx={ctx} />}
+              {currentView === 'shortage_log' && ['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <ShortageLogView ctx={ctx} />}
+              {currentView === 'control_report' && currentUser?.role === 'admin' && <ControlReportView ctx={ctx} />}
               {currentView === 'rb301_audit' && currentUser?.role === 'admin' && <Rb301AuditView ctx={ctx} />}
               {currentView === 'research_export' && currentUser?.role === 'admin' && <ResearchExportView ctx={ctx} />}
               {currentView === 'substock_sync' && currentUser?.role === 'admin' && <SubstockSyncView ctx={ctx} />}

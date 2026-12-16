@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.32.0';
+const APP_VERSION = '6.33.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -425,6 +425,18 @@ const isDispenseQtyLockedValid = (qty, item) => {
   return Math.abs((safeQty / pack) - Math.round(safeQty / pack)) < 1e-9;
 };
 
+// v6.33 ยาที่รับผ่านใบ ฉ อยู่ที่ รพ.สต. แล้ว → ยอดเหลือระบบ = ยอดยกมา + ใบ ฉ − ยอดใช้
+// นับเฉพาะรายการที่ตั้ง emergencyInStock (ใบที่บันทึก/อนุมัติตั้งแต่ v6.33) — ใบเก่าแสดงเหมือนเดิม · กรอกคงเหลือจริง = ใช้ยอดนับ (ถือว่ารวมใบ ฉ แล้ว)
+const emergencyStockQty = (item) => (item && item.emergencyInStock === true) ? toNonNegativeNumber(item.emergencyQty) : 0;
+// v6.33 คืนยา: เครดิตใหม่ = เครดิตล่าสุด − จำนวนคืน (ไม่มีเครดิต = ใช้ยอดรวม Lot) · ไม่ต่ำกว่า 0 · ส่วนที่ขาด/เครดิตไม่ตรง Lot = ธงให้แอดมินตรวจ
+const returnCreditChange = (credit, lotSum, qty) => {
+  const missing = credit === null || credit === undefined || !Number.isFinite(Number(credit));
+  const base = missing ? toSafeNumber(lotSum) : toSafeNumber(credit);
+  const q = toNonNegativeNumber(qty);
+  const used = Math.min(q, Math.max(0, base));
+  return { credit_before: missing ? null : base, credit_base: base, credit_after: Math.max(0, base - q), credit_delta: -used,
+    credit_missing: missing, credit_shortfall: q - used, credit_lot_mismatch: !missing && Math.abs(base - toSafeNumber(lotSum)) > 1e-6 };
+};
 // ─── Requisition Item Lock ────────────────────────────────
 const lockRequisitionItem = (rawItem) => {
   const item = Object.assign({}, rawItem);
@@ -456,8 +468,8 @@ const lockRequisitionItem = (rawItem) => {
   }
   const reconciliationBase = item.actualStockTouched && item.actualStock !== null && item.actualStock !== undefined
     ? toNonNegativeNumber(item.actualStock)
-    : (item.prevExcess - item.usage);
-  item.systemStock = item.prevExcess - item.usage;
+    : (item.prevExcess + emergencyStockQty(item) - item.usage);
+  item.systemStock = item.prevExcess + emergencyStockQty(item) - item.usage;
   item.newExcess = reconciliationBase + item.dispenseQty;
   return item;
 };
@@ -633,7 +645,9 @@ const recalcVmiItem = (rawItem, options, masterDrug) => {
   item.maximumQty = getMaximumQty(masterDrug || item);
   const usage = options.usage !== undefined ? toNonNegativeNumber(options.usage) : toNonNegativeNumber(item.usage);
   const targetVMI = calcTargetVMI([].concat(getRecent5(item), [usage]));
-  const systemStock = toSafeNumber(item.prevExcess) - usage;
+  const emQty = options.emergencyQty !== undefined ? toNonNegativeNumber(options.emergencyQty) : emergencyStockQty(item);
+  if (options.emergencyQty !== undefined) { item.emergencyQty = emQty; item.emergencyInStock = emQty > 0; }
+  const systemStock = toSafeNumber(item.prevExcess) + emQty - usage;
   const actualTouched = options.actualStockTouched !== undefined ? !!options.actualStockTouched : !!item.actualStockTouched;
   const actualStock = actualTouched
     ? toNonNegativeNumber(options.actualStock !== undefined ? options.actualStock : item.actualStock)

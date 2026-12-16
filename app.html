@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.32.0"></script>
+  <script src="shared.js?v=6.33.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.32.0';
+      var need = '6.33.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -1064,6 +1064,20 @@
     // ===== v6.11 ส่งใบ รบ.301 = ตัดคลังพร้อมกัน =====
     // ตัดยอดใช้ผู้ป่วย (getRb301UsageQty) ออกจากคลังเสมือนทันทีที่ส่งใบเบิก (FEFO) — ตัดเฉพาะส่วนที่ยังไม่เคยตัดของใบนี้ (แก้ใบแล้วส่งใหม่ไม่ตัดซ้ำ)
     // ไม่ประทับ manual_adjusted_at (ไม่ใช่การตรวจนับ) · ตอนจัดยาเสร็จ engine กระทบยอดกับยอดคงเหลือที่แจ้งอีกครั้งตามเดิม
+    // v6.33 (R-07) เครดิตที่ถูกหักจากการคืนยา หลังเวลาสร้างใบเบิก → Map drugId → ยอดเปลี่ยน (ติดลบ)
+    const loadReturnCreditAdjust = async (req) => {
+      const out = new Map();
+      const since = tsToMillis(req?.created_at);
+      if (!req?.hospitalId || !since) return out;
+      const sn = await db.collection('vmi_stock_events').where('hospital_id', '==', String(req.hospitalId)).where('event_type', '==', 'STOCK_RETURN').get();
+      sn.docs.forEach(d => {
+        const e = d.data() || {};
+        if (tsToMillis(e.created_at) <= since) return;
+        const delta = e.credit_delta !== undefined ? toSafeNumber(e.credit_delta) : toSafeNumber(e.qty_delta);
+        if (delta) out.set(String(e.drug_id), (out.get(String(e.drug_id)) || 0) + delta);
+      });
+      return out;
+    };
     const applyUsageCutToVirtualStock = async (ctx, hospId, reqId, items, roundLabel) => {
       const want = new Map();
       (items || []).forEach(it => { if (String(it.type) === '6') return; const q = getRb301UsageQty(it); if (q > 0) want.set(String(it.drugId), (want.get(String(it.drugId)) || 0) + q); });
@@ -1708,6 +1722,10 @@ const ReturnDrugView = ({ ctx }) => {
           await db.runTransaction(async (tx) => {
             const lotRefs = lotLines.map(x => db.collection('vmi_virtual_lots').doc(x.l.id));
             const snaps = await Promise.all(lotRefs.map(r => tx.get(r)));
+            // v6.33 เครดิตใหม่ = เครดิตล่าสุด (อ่านใน transaction) − จำนวนคืน · ไม่มีเครดิต = ใช้ยอดรวม Lot · ไม่ต่ำกว่า 0 (ส่วนที่ขาดบันทึกให้แอดมินตรวจ)
+            const creditIds = [...byDrug.keys()];
+            const creditSnaps = await Promise.all(creditIds.map(id => tx.get(db.collection('current_excess').doc(`${hospId}_${id}`))));
+            const creditBefore = new Map(creditIds.map((id, i) => [id, creditSnaps[i].exists && Number.isFinite(Number(creditSnaps[i].data().excess_balance)) ? toSafeNumber(creditSnaps[i].data().excess_balance) : null]));
             snaps.forEach((sn, i) => {
               const x = lotLines[i];
               if (!sn.exists) throw new Error(`ไม่พบ Lot ${x.l.lot_no} ของ ${x.d.name} กรุณารีเฟรช`);
@@ -1719,16 +1737,21 @@ const ReturnDrugView = ({ ctx }) => {
               tx.update(lotRefs[i], { remaining_qty: left, active: left > 0, manual_adjusted_at: firebase.firestore.FieldValue.serverTimestamp(),
                 manual_adjusted_by_uid: ctx.currentUser.uid, manual_adjusted_by_name: ctx.currentUser.name, manual_adjust_reason: `คืนยา ${returnId}`, updated_at: firebase.firestore.FieldValue.serverTimestamp() });
             });
+            const creditLog = [];
             byDrug.forEach(({ d, lines }) => {
               const sum = lines.reduce((s, x) => s + x.q, 0);
+              const cr = returnCreditChange(creditBefore.get(d.drugId), d.currentBal, sum);
+              creditLog.push({ drug_id: d.drugId, lot_before: d.currentBal, ...cr });
               tx.set(db.collection('vmi_stock_events').doc(), { hospital_id: hospId, drug_id: d.drugId, event_type: 'STOCK_RETURN', qty_delta: -sum, before_qty: d.currentBal,
                 after_qty: Math.max(0, d.currentBal - sum), allocations: lines.map(x => ({ lot_doc_id: x.l.id, lot_no: x.l.lot_no, expiry: x.l.expiry, qty: x.q })),
+                credit_before: cr.credit_before, credit_after: cr.credit_after, credit_delta: cr.credit_delta, credit_missing: cr.credit_missing, credit_shortfall: cr.credit_shortfall, credit_lot_mismatch: cr.credit_lot_mismatch,
                 source_return_id: returnId, reason: 'ส่งคืนยา/เวชภัณฑ์', actor_uid: ctx.currentUser.uid, actor_name: ctx.currentUser.name,
                 source: 'RETURN_DRUG_VIEW', created_at: firebase.firestore.FieldValue.serverTimestamp(), schema_version: APP_SCHEMA_VERSION });
-              tx.set(db.collection('current_excess').doc(`${hospId}_${d.drugId}`), { hospital_id: hospId, drug_id: d.drugId, excess_balance: Math.max(0, d.currentBal - sum),
+              tx.set(db.collection('current_excess').doc(`${hospId}_${d.drugId}`), { hospital_id: hospId, drug_id: d.drugId, excess_balance: cr.credit_after,
                 last_updated: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true });
             });
-            tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'STOCK_RETURN', 'stock_returns', returnId, { hospital_id: hospId, item_count: items.length, manual_item_count: manual.length, total_value: returnDoc.totalValue }));
+            tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'STOCK_RETURN', 'stock_returns', returnId, { hospital_id: hospId, item_count: items.length, manual_item_count: manual.length, total_value: returnDoc.totalValue,
+              credit_changes: creditLog, credit_review_needed: creditLog.some(c => c.credit_missing || c.credit_shortfall > 0 || c.credit_lot_mismatch) }));
           });
           try {
             const done = new Set(items.map(i => String(i.drugId)));
@@ -1801,7 +1824,7 @@ const ReturnDrugView = ({ ctx }) => {
                           <tr key={l.id} className={`${i === d.lots.length - 1 ? 'border-b border-slate-200' : ''} ${rq > 0 ? 'bg-red-50/60' : d.queued ? 'bg-emerald-50/60' : ''}`}>
                             {i === 0 && <>
                               <td className="p-3 align-top" rowSpan={d.lots.length}><div className="font-bold text-slate-800">{d.name}</div><div className="text-[11px] font-mono text-slate-400">{d.drugId} · {d.packSize > 1 ? `${d.packSize} ` : ''}{d.unit}</div>{d.queued && <div className="text-[10px] font-bold text-emerald-600 mt-1"><i className="fa-solid fa-boxes-stacked mr-1"></i>เพิ่มจากชั้นยาแล้ว</div>}</td>
-                              <td className="p-3 align-top text-center font-bold text-blue-600" rowSpan={d.lots.length}>{d.currentBal.toLocaleString('th-TH')}</td>
+                              <td className="p-3 align-top text-center font-bold text-blue-600" rowSpan={d.lots.length}>{d.currentBal.toLocaleString('th-TH')}{(() => { const b = ctx.findBalance(hospId, d.drugId); const c = b ? toSafeNumber(b.excess_balance) : null; return c !== null && Math.abs(c - d.currentBal) > 1e-6 ? <div className="ret-credit-mismatch text-[10px] font-bold text-amber-700 mt-1">เครดิตระบบ {c.toLocaleString('th-TH')}<br/>(หักจากเครดิต)</div> : null; })()}</td>
                               <td className="p-3 align-top text-center w-28" rowSpan={d.lots.length}><input type="number" min="0" value={actualByDrug[d.drugId] ?? ''} onChange={e => setActual(d, e.target.value)} placeholder="ยอดมีจริง" className="w-24 border-b-2 border-amber-300 bg-transparent p-1 text-center font-bold text-amber-900 outline-none focus:border-amber-600" /></td>
                             </>}
                             <td className="p-3"><span className="font-mono font-bold">{l.lot_no || '(ไม่มีเลข Lot)'}</span> · EXP {expTh(l.expiry)}{expBadge(days)} · <span className="text-slate-500">เหลือ {l.remaining.toLocaleString('th-TH')}</span></td>
@@ -3059,6 +3082,11 @@ const CreateReqView = ({ ctx, round = null }) => {
       }, [hospId]);
       const emergencyByDrug = useMemo(() => { const m = new Map(); emergencyDocs.forEach(d => (d.items || []).filter(it => String(it.type) !== '6').forEach(it => m.set(String(it.drugId), (m.get(String(it.drugId)) || 0) + toNonNegativeNumber(it.qty)))); return m; }, [emergencyDocs]);
       const emQtyOf = (id) => emergencyByDrug.get(String(id)) || 0;
+      // v6.33 คิดยอดแนะนำใหม่เมื่อยอดใบ ฉ ของยาไม่ตรงกับในรายการ (ยอดเหลือระบบ = ยกมา + ใบ ฉ − ยอดใช้)
+      useEffect(() => {
+        if (!items.some(it => Math.abs(emQtyOf(it.drugId) - emergencyStockQty(it)) > 1e-9)) return;
+        setItems(prev => prev.map(it => Math.abs(emQtyOf(it.drugId) - emergencyStockQty(it)) > 1e-9 ? recalcWorkingItem(it, { emergencyQty: emQtyOf(it.drugId) }) : it));
+      }, [emergencyByDrug, items]);
 
       const scrollToDrugRow = (drugId) => {
         if (!drugId) return;
@@ -3500,6 +3528,9 @@ const CreateReqView = ({ ctx, round = null }) => {
                 maximumApplied: !!item.maximumApplied, maximumBeforeQty: toNonNegativeNumber(item.maximumBeforeQty),
                 ...(toNonNegativeNumber(item.ncdsOutreachQty) > 0 ? { ncdsOutreachQty: toNonNegativeNumber(item.ncdsOutreachQty), ncdsOutreachDates: Array.isArray(item.ncdsOutreachDates) ? item.ncdsOutreachDates.map(String) : [], ncdsOutreachPatients: toNonNegativeNumber(item.ncdsOutreachPatients) } : {})
               };
+              // v6.33 ใบ ฉ อยู่ที่ รพ.สต. แล้ว → นับเข้ายอดเหลือระบบ/เครดิตใหม่ (emergencyInStock)
+              const emq0 = emQtyOf(item.drugId);
+              if (emq0 > 0) { base.emergencyQty = emq0; base.emergencyInStock = true; }
               const locked = lockRequisitionItem(base);
               locked.systemSuggestedQty = toNonNegativeNumber(item.systemSuggestedQty);
               locked.finalRequestedQty = toNonNegativeNumber(locked.dispenseQty);
@@ -3510,7 +3541,7 @@ const CreateReqView = ({ ctx, round = null }) => {
               locked.requestedExtraQty = locked.requestMore;
               locked.extraDispenseQtyAtSubmit = Math.max(0, lockedDelta);
               const emq = emQtyOf(item.drugId);
-              if (emq > 0) locked.emergencyQty = emq; else delete locked.emergencyQty;
+              if (emq > 0) { locked.emergencyQty = emq; locked.emergencyInStock = true; } else { delete locked.emergencyQty; delete locked.emergencyInStock; }
               return locked;
            }).filter(item => item.drugId);
 
@@ -3921,8 +3952,9 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
             <p className="text-slate-500 mb-8 text-lg">ระบบเปิดให้ทำเรื่องเติมยาเฉพาะ <span className="font-bold text-slate-700">วันที่ 20 ถึง 31 ของเดือน</span></p>
             <div className="flex flex-col sm:flex-row justify-center gap-4">
               <button onClick={() => { ctx.setTargetUploadHosp(null); ctx.setCurrentView('dashboard'); }} className="bg-slate-100 text-slate-600 px-6 py-3 rounded-xl font-bold hover:bg-slate-200 transition">กลับหน้าหลัก</button>
-              <button onClick={() => setAcknowledged(true)} className="bg-gradient-to-r from-amber-400 to-orange-500 text-white px-6 py-3 rounded-xl font-bold hover:scale-105 transition shadow-lg shadow-amber-200">เข้าสู่โหมดฉุกเฉิน</button>
+              <button id="out-period-emergency" onClick={() => { ctx.setTargetUploadHosp(null); ctx.setCurrentView('emergency_req'); }} className="bg-gradient-to-r from-red-500 to-rose-600 text-white px-6 py-3 rounded-xl font-bold hover:scale-105 transition shadow-lg shadow-red-200"><i className="fa-solid fa-truck-medical mr-2"></i>ไปเบิกยาฉุกเฉิน (ใบ ฉ)</button>
             </div>
+            <p className="text-sm text-slate-500 mt-6">ต้องการยาด่วนนอกช่วงเวลา ให้ทำ <b>ใบเบิกยาฉุกเฉิน (ใบ ฉ)</b> — ระบบจะรวมยอดเข้าใบเบิกรอบถัดไปให้เอง · หากจำเป็นต้องทำใบเบิกปกตินอกช่วงเวลา กรุณาติดต่อ Admin</p>
           </div>
         );
       }
@@ -4826,7 +4858,7 @@ const ViewReqView = ({ ctx }) => {
             dispenseQty: qty,
             finalRequestedQty: qty,
             dispensePack: qty > 0 ? Math.ceil(qty / safePackSize(current.packSize)) : 0,
-            newExcess: (current.actualStockTouched && current.actualStock !== null && current.actualStock !== undefined ? toNonNegativeNumber(current.actualStock) : (toSafeNumber(current.prevExcess) - toNonNegativeNumber(current.usage))) + qty,
+            newExcess: (current.actualStockTouched && current.actualStock !== null && current.actualStock !== undefined ? toNonNegativeNumber(current.actualStock) : (toSafeNumber(current.prevExcess) + emergencyStockQty(current) - toNonNegativeNumber(current.usage))) + qty,
             requestMore: Math.max(0, qty - systemSuggested),
             requestLess: Math.max(0, systemSuggested - qty),
             isAdjusted: true
@@ -5165,6 +5197,10 @@ const ViewReqView = ({ ctx }) => {
           : (Array.isArray(req.invs_items_snapshot) && req.invs_items_snapshot.length ? req.invs_items_snapshot : (req.invs_request_lot_snapshot || []));
         const invsUnitCost = new Map();
         (invsSrc || []).forEach(x => { const c = toNonNegativeNumber(x?.cost); if (x && x.drug_id != null && c > 0) invsUnitCost.set(String(x.drug_id), c); });
+        // v6.33 (R-07) คืนยาหลังสร้างใบนี้ → เครดิตตอนสร้างใบ (prevExcess) ยังไม่หัก → นำส่วนที่คืนมาหักตอนอนุมัติ แทนการเขียนทับ
+        let returnAdj = new Map();
+        try { returnAdj = await loadReturnCreditAdjust(req); }
+        catch (e) { setIsApproving(false); ctx.showToast('อ่านประวัติคืนยาไม่สำเร็จ — ยังไม่อนุมัติ: ' + (e?.message || e), 'error'); return; }
 
         // ก่อนอนุมัติ Admin re-derive master fields/สถานะยกเลิกจากฐานปัจจุบันอีกครั้ง
         // เพื่อไม่เชื่อข้อมูลราคา/pack/type/สถานะที่มาจาก client เพียงอย่างเดียว
@@ -5193,10 +5229,14 @@ const ViewReqView = ({ ctx }) => {
             if (Math.abs(invsPrice - item.price) > 0.0001) item.price_before_invs = item.price;
             item.price = invsPrice; item.price_source = 'INVS';
           }
-          const reconciliationBase = raw.actualStockTouched && raw.actualStock !== null && raw.actualStock !== undefined
+          // v6.33 ใบ ฉ ที่รวมในใบนี้อยู่ที่ รพ.สต. แล้ว — นับเข้ายอดเหลือ (กรอกคงเหลือจริง = ใช้ยอดนับ)
+          if (toNonNegativeNumber(raw.emergencyQty) > 0) item.emergencyInStock = true; else delete item.emergencyInStock;
+          const retAdj = returnAdj.get(String(raw.drugId)) || 0;
+          if (retAdj) item.returnCreditAdj = retAdj; else delete item.returnCreditAdj;
+          const reconciliationBase = (raw.actualStockTouched && raw.actualStock !== null && raw.actualStock !== undefined
             ? toNonNegativeNumber(raw.actualStock)
-            : (item.prevExcess - item.usage);
-          item.systemStock = item.prevExcess - item.usage;
+            : (item.prevExcess + emergencyStockQty(item) - item.usage)) + retAdj;
+          item.systemStock = item.prevExcess + emergencyStockQty(item) - item.usage;
           item.actualStock = raw.actualStockTouched ? toNonNegativeNumber(raw.actualStock) : null;
           item.actualStockTouched = !!raw.actualStockTouched;
           if (item.isDiscontinued || item.type === '6') {
@@ -5324,9 +5364,10 @@ const ViewReqView = ({ ctx }) => {
               approved_by_name: ctx.currentUser.name,
               approval_token: firebase.firestore.FieldValue.delete(),
               approval_error: firebase.firestore.FieldValue.delete(),
+              credit_return_adjust: Object.fromEntries(returnAdj),
               updated_at: firebase.firestore.FieldValue.serverTimestamp()
             });
-            tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'REQUISITION_APPROVE', 'requisitions', req.id, { hospital_id: req.hospitalId, month: req.month, year: req.year, item_count: approvedItems.length, reconciled_stock_items: approvedItems.filter(i => i.actualStockTouched).length }));
+            tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'REQUISITION_APPROVE', 'requisitions', req.id, { hospital_id: req.hospitalId, month: req.month, year: req.year, credit_return_adjust: Object.fromEntries(returnAdj), item_count: approvedItems.length, reconciled_stock_items: approvedItems.filter(i => i.actualStockTouched).length }));
           });
 
           ctx.showToast('อนุมัติและอัปเดตสต๊อกเรียบร้อยแล้ว');
@@ -5468,6 +5509,61 @@ const ViewReqView = ({ ctx }) => {
             finally { setIsMovingPeriod(false); }
           } });
       };
+      // v6.33 แอดมินแปลงใบเบิกรอบปกติที่ รพ.สต. ทำผิดแบบ (ควรเป็นใบ ฉ) → สร้าง rpst_emergency (Approved) + ลบใบเดิม ใน transaction เดียว
+      const [convertEm, setConvertEm] = useState(null);
+      const canConvertEm = isAdmin && !!req && !req.invs_sub_po_no && ['Draft','Pending','Rejected','ApprovalFailed'].includes(req.status);
+      const emItemsFromReq = (r) => (r?.items || []).map(it => ({ drugId: String(it.drugId), name: safeText(it.name), unit: safeText(it.unit), packSize: safePackSize(it.packSize), price: toNonNegativeNumber(it.price), type: safeText(it.type || '1'),
+        qty: toNonNegativeNumber(it.dispenseQty ?? it.finalRequestedQty) })).filter(it => it.qty > 0 && it.type !== '6');
+      const openConvertEm = async () => {
+        if (!canConvertEm) return;
+        let cutLeft = 0;
+        try {
+          const ev = await db.collection('vmi_stock_events').where('hospital_id', '==', String(req.hospitalId)).where('source_requisition_id', '==', String(req.id)).get();
+          ev.docs.forEach(d => { const e = d.data(); if (e.source === 'RB301_USAGE') cutLeft -= toSafeNumber(e.qty_delta); });
+        } catch (e) {}
+        setConvertEm({ reason: safeText(req.note || req.remark || ''), cutLeft, busy: false });
+      };
+      const doConvertEm = async () => {
+        if (!canConvertEm || !convertEm) return;
+        const items = emItemsFromReq(req);
+        const check = checkEmergencyItems(ctx, req.hospitalId, items, convertEm.reason);
+        if (!check.ok) return ctx.showToast('แปลงไม่ได้: ' + check.errors.join(' · '), 'error');
+        setConvertEm(c => ({ ...c, busy: true }));
+        try {
+          const now = new Date();
+          const src = req.submitted_at || req.created_at;
+          const srcDate = src?.toDate ? src.toDate() : (src ? new Date(src) : now);
+          const formDate = toYmd(isNaN(srcDate.getTime()) ? now : srcDate);
+          const id = `EM-${req.hospitalId}-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+          const ts = firebase.firestore.FieldValue.serverTimestamp();
+          const total = check.valid.reduce((s, it) => s + emergencyItemValue(it), 0);
+          const emDoc = {
+            id, doc_no: 'ฉ ' + id.slice(-15), hospitalId: String(req.hospitalId), hospital_name: safeText(ctx.findHospital(req.hospitalId)?.hospital_name || req.hospitalId), status: 'Approved', form_date: formDate, reason: safeText(convertEm.reason),
+            items: check.valid.map(it => { const tg = emergencyTargetOf(ctx, req.hospitalId, it.drugId); return { ...it, over_target: tg > 0 && it.qty > tg }; }),
+            warnings: check.warnings, item_count: check.valid.length, total_value: Math.round(total * 100) / 100, merged_req_id: '',
+            created_by_uid: safeText(req.created_by_uid || ''), created_by_name: safeText(req.created_by_name || ''),
+            converted_from_req_id: String(req.id), converted_from_round: safeText(formatBillRound(req, ctx.appDb.requisitions)), converted_by_uid: ctx.currentUser.uid, converted_by_name: safeText(ctx.currentUser.name), converted_at: ts,
+            created_at: ts, updated_at: ts
+          };
+          const mergedSnap = await db.collection('rpst_emergency').where('merged_req_id', '==', String(req.id)).get().catch(() => null);
+          const reqRef = db.collection('requisitions').doc(req.id); const emRef = db.collection('rpst_emergency').doc(id); const auditRef = db.collection('audit_logs').doc();
+          await db.runTransaction(async (tx) => {
+            const snap = await tx.get(reqRef);
+            if (!snap.exists) throw new Error('ไม่พบใบเบิก (อาจถูกแปลง/ลบไปแล้ว)');
+            const cur = snap.data();
+            if (cur.invs_sub_po_no || !['Draft','Pending','Rejected','ApprovalFailed'].includes(cur.status)) throw new Error('ใบนี้ส่ง INVS/อนุมัติแล้ว แปลงไม่ได้');
+            const emSnap = await tx.get(emRef); if (emSnap.exists) throw new Error('เลขใบ ฉ ซ้ำ ลองใหม่อีกครั้ง');
+            tx.set(emRef, emDoc);
+            (mergedSnap ? mergedSnap.docs : []).forEach(d => tx.update(d.ref, { merged_req_id: '', updated_at: ts }));
+            tx.delete(reqRef);
+            tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'REQUISITION_CONVERT_EMERGENCY', 'requisitions', req.id, { hospital_id: req.hospitalId, month: cur.month, year: cur.year, status: cur.status, emergency_id: id, item_count: emDoc.item_count, total_value: emDoc.total_value, unmerged_emergency: (mergedSnap ? mergedSnap.docs.map(d => d.id) : []), usage_cut_left: convertEm.cutLeft || 0 }));
+          });
+          if (ctx.setAppDb) ctx.setAppDb(prev => ({ ...prev, requisitions: (prev.requisitions || []).filter(r => String(r.id) !== String(req.id)) }));
+          setConvertEm(null);
+          ctx.showToast(`แปลงเป็น ${emDoc.doc_no} แล้ว — ลบใบเบิกรอบเดิม รพ.สต. ทำใบรอบปกติใหม่ได้ (ยอดใบ ฉ จะรวมเข้าให้เอง)`);
+          ctx.setCurrentReqId(null); ctx.setCurrentView('dashboard');
+        } catch (e) { setConvertEm(c => c ? { ...c, busy: false } : c); ctx.showToast('แปลงไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+      };
       const handleSaveRequisitionNumber = async () => {
         if (!isAdmin || !req) return;
         const info = getFiscalInfo(req.month, req.year);
@@ -5554,6 +5650,7 @@ const ViewReqView = ({ ctx }) => {
               {isAdmin && invsSent && <div className="bg-cyan-50 text-cyan-800 border border-cyan-200 px-3 py-2 rounded-xl text-xs font-black"><i className="fa-solid fa-circle-check mr-1"></i>INVS {req.invs_sub_po_no || 'SENT'}</div>}
               {isAdmin && <div className="flex items-center gap-1 bg-indigo-50 border border-indigo-200 rounded-xl px-2 py-1 text-xs text-indigo-800" title="Admin แก้เลขใบเบิกได้โดยไม่กระทบจำนวนยา/Stock"><span className="font-bold">เลขใบเบิก</span><input type="number" min="1" step="1" value={fiscalTermDraft} onChange={e=>setFiscalTermDraft(Math.max(1,toNonNegativeInt(e.target.value,1)))} className="w-14 h-7 border border-indigo-200 rounded bg-white text-center font-black outline-none"/><span className="font-black">/{fiscalYear}</span><button onClick={handleSaveRequisitionNumber} disabled={isSavingReqNo} className="h-7 px-2 rounded bg-indigo-600 text-white font-bold disabled:opacity-50">{isSavingReqNo?'...':'บันทึก'}</button></div>}
               {isAdmin && <div id="req-period-box" className="flex items-center gap-1 bg-amber-50 border border-amber-200 rounded-xl px-2 py-1 text-xs text-amber-900" title="ย้ายใบไปรอบเบิกที่ถูกต้อง (แก้เฉพาะเดือน/ปีของใบ)"><span className="font-bold">รอบเบิก</span><select id="req-period-month" value={periodDraft.month} onChange={e=>setPeriodDraft(p=>({ ...p, month:Number(e.target.value) }))} className="h-7 border border-amber-200 rounded bg-white">{THAI_MONTHS.map((m,i)=><option key={i} value={i+1}>{m}</option>)}</select><select id="req-period-year" value={periodDraft.year} onChange={e=>setPeriodDraft(p=>({ ...p, year:Number(e.target.value) }))} className="h-7 border border-amber-200 rounded bg-white">{[periodDraft.year-1, periodDraft.year, periodDraft.year+1].map(y=><option key={y} value={y}>{y+543}</option>)}</select><button id="req-period-save" onClick={handleMovePeriod} disabled={isMovingPeriod || (Number(periodDraft.month)===Number(req.month) && Number(periodDraft.year)===Number(req.year))} className="h-7 px-2 rounded bg-amber-600 text-white font-bold disabled:opacity-40">{isMovingPeriod?'...':'ย้าย'}</button>{req.period_moved_from && <span className="text-[10px] text-amber-700">(ย้ายจาก {Number(req.period_moved_from.month)}/{Number(req.period_moved_from.year)+543})</span>}</div>}
+              {canConvertEm && <button id="req-convert-em" onClick={openConvertEm} className="bg-red-50 text-red-700 border border-red-200 px-4 py-2 rounded-xl font-bold shadow-sm hover:bg-red-100 transition" title="รพ.สต. ทำใบ ฉ ผิดแบบเป็นใบรอบปกติ → แปลงเป็นใบเบิกฉุกเฉิน"><i className="fa-solid fa-truck-medical mr-2"></i>แปลงเป็นใบ ฉ</button>}
               {isAdmin && canEdit && <button onClick={()=>setShowHiddenItems(v=>!v)} className={`border px-4 py-2 rounded-xl font-bold shadow-sm transition ${showHiddenItems?'bg-slate-800 text-white border-slate-800':'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'}`}><i className={`fa-solid ${showHiddenItems?'fa-eye-slash':'fa-eye'} mr-2`}></i>{showHiddenItems?'ซ่อนรายการ 0':`แสดงรายการที่ซ่อน (${hiddenItemCount})`}</button>}
               <button onClick={() => {
                 if (isPrinted) return handleTriggerPrint();
@@ -5921,6 +6018,18 @@ const ViewReqView = ({ ctx }) => {
             </Modal>
           )}
 
+          {convertEm && (
+            <Modal isOpen={true} title="แปลงเป็นใบเบิกฉุกเฉิน (ใบ ฉ)" onClose={() => !convertEm.busy && setConvertEm(null)} maxWidth="max-w-2xl">
+              <div id="convert-em-modal" className="space-y-3 text-sm">
+                <p className="text-slate-600">สร้างใบ ฉ (อนุมัติแล้ว) จากรายการที่มีจำนวนในใบ <b>{req.id}</b> แล้ว<b className="text-red-600">ลบใบเบิกรอบนี้</b> — รพ.สต. ทำใบรอบปกติใหม่ได้ และระบบจะรวมยอดใบ ฉ เข้าใบรอบถัดไปเอง (คิดมูลค่า ไม่จ่ายซ้ำ)</p>
+                <div className="max-h-56 overflow-auto border rounded-xl"><table className="w-full text-xs"><thead className="bg-slate-50"><tr><th className="p-2 text-left">รายการ</th><th className="p-2 text-right">จำนวน</th></tr></thead><tbody>{emItemsFromReq(req).map(it => <tr key={it.drugId} className="border-t"><td className="p-2">{it.name}</td><td className="p-2 text-right font-bold">{formatQty(it.qty, it.packSize)} {it.unit}</td></tr>)}</tbody></table></div>
+                {(() => { const ck = checkEmergencyItems(ctx, req.hospitalId, emItemsFromReq(req), convertEm.reason); return <>{ck.errors.map((e, i) => <div key={'e' + i} className="text-red-700 bg-red-50 rounded px-2 py-1">✗ {e}</div>)}{ck.warnings.map((w, i) => <div key={'w' + i} className="text-amber-800 bg-amber-50 rounded px-2 py-1">⚠ {w}</div>)}</>; })()}
+                {convertEm.cutLeft > 0 && <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">ใบนี้ตัดยอดใช้ รบ.301 ออกจากคลัง รพ.สต. ไปแล้ว {convertEm.cutLeft.toLocaleString()} หน่วยย่อย — การแปลงไม่คืนยอดนี้ ให้ รพ.สต. ตรวจนับเพื่อปรับคลัง</div>}
+                <label className="block font-bold text-slate-700">เหตุผลการเบิกฉุกเฉิน<textarea id="convert-em-reason" value={convertEm.reason} onChange={e => setConvertEm(c => ({ ...c, reason: e.target.value }))} rows={2} className="mt-1 w-full border rounded-xl p-2 font-normal" placeholder="เช่น ยาหมดก่อนรอบเบิก"></textarea></label>
+                <div className="flex justify-end gap-2"><button onClick={() => setConvertEm(null)} disabled={convertEm.busy} className="px-4 py-2 rounded-xl bg-slate-100 font-bold">ยกเลิก</button><button id="convert-em-go" onClick={doConvertEm} disabled={convertEm.busy || !safeText(convertEm.reason)} className="px-5 py-2 rounded-xl bg-red-600 text-white font-bold disabled:opacity-40">{convertEm.busy ? 'กำลังแปลง...' : 'แปลงเป็นใบ ฉ + ลบใบเดิม'}</button></div>
+              </div>
+            </Modal>
+          )}
           {showValueAudit && (
             <Modal title="ตรวจสอบมูลค่าใบเบิก" isOpen={true} onClose={()=>setShowValueAudit(false)} maxWidth="max-w-6xl">
               <div className="space-y-4">

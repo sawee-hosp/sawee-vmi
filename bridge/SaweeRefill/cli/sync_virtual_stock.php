@@ -1,6 +1,11 @@
 <?php
 /**
- * Sawee Rxfill Virtual Stock Engine v1.1
+ * Sawee Rxfill Virtual Stock Engine v1.3
+ *
+ * v1.3 (เว็บ v6.33): รายการที่มี emergencyInStock=true (ใบ ฉ นับเข้ายอดเหลือ/เครดิตแล้ว)
+ * - กระทบยอด Lot ใช้ยอด "ก่อนรับของใบนี้" = (ยอดนับ หรือ systemStock) + returnCreditAdj − ใบ ฉ
+ * - รับเข้า Lot ตามยอดรับจริง INVS ทั้งหมด (รวมใบ ฉ) — รายการเก่า (ไม่มีธง) ทำแบบ v1.2 เดิม
+ * - returnCreditAdj = เครดิตที่ถูกหักจากการคืนยาหลังสร้างใบ (Lot ถูกตัดไปแล้วตอนคืน)
  *
  * v1.1 (ประหยัดโควตา Firestore):
  * - ข้ามใบเบิกที่ประมวลผลครบแล้ว (vmi_stock_engine_done) และใบที่กระทบยอดแล้วรอ INVS ยืนยัน (vmi_recon_done)
@@ -15,7 +20,7 @@
 declare(strict_types=1);
 date_default_timezone_set('Asia/Bangkok');
 
-const VSTOCK_VERSION = '1.2.0';
+const VSTOCK_VERSION = '1.3.0';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FIRESTORE_SCOPE = 'https://www.googleapis.com/auth/datastore';
 
@@ -291,6 +296,10 @@ try {
                     $target=($item['actualStockTouched']??false)
                         ? numV($item['actualStock']??0)
                         : numV($item['systemStock']??max(0,(float)($item['prevExcess']??0)-(float)($item['usage']??0)));
+                    // v1.3 ยอดก่อนรับของใบนี้: หักใบ ฉ (จะเข้ามาพร้อมยอดรับ INVS) · บวกส่วนคืนยาหลังสร้างใบ (ติดลบ)
+                    $target+=(float)($item['returnCreditAdj']??0);
+                    if (!empty($item['emergencyInStock'])) $target-=numV($item['emergencyQty']??0);
+                    $target=max(0.0,$target);
                     $need=max(0.0,$before-$target); $left=$need; $allocations=[]; $writes=[];
 
                     foreach ($rows as $idx=>$lot) {
@@ -330,7 +339,8 @@ try {
                 if ($confirmed && $allReconciled && $snapshot) {
                     // v1.2 ยอดเบิกฉุกเฉิน (ใบ ฉ) อยู่ที่ รพ.สต. แล้ว (รวมในยอดที่แจ้ง) → ไม่บวกเข้า Lot ซ้ำ
                     $emLeft=[];
-                    foreach ($items as $it) { $d=cleanV($it['drugId']??''); $e=numV($it['emergencyQty']??0); if($d!=='' && $e>0) $emLeft[$d]=($emLeft[$d]??0)+$e; }
+                    // v1.3 รายการ emergencyInStock = ใบ ฉ รับเข้า Lot ตามยอด INVS (ไม่หัก)
+                    foreach ($items as $it) { if(!empty($it['emergencyInStock'])) continue; $d=cleanV($it['drugId']??''); $e=numV($it['emergencyQty']??0); if($d!=='' && $e>0) $emLeft[$d]=($emLeft[$d]??0)+$e; }
                     foreach ($snapshot as $idx=>$row) {
                         $qty=numV($row['qty_rcv']??$row['QTY_RCV']??0);
                         $emDrug=cleanV($row['drug_id']??$row['WORKING_CODE']??'');

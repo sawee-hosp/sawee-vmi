@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.34.0';
+const APP_VERSION = '6.35.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1125,6 +1125,56 @@ const qtyCheckFlags = (items, hist, scope) => {
     if (reasons.length) out.push(Object.assign({}, it, { qty: q, reasons: reasons, median: med, suggestPack: pack > 1 && q < pack ? q * pack : 0 }));
   });
   return out;
+};
+// ===== v6.35 เฟส 3ก ควบคุมการเบิก
+// 3.1 ขอเกินยอดแนะนำ (dispenseQty > systemSuggestedQty) ต้องมีเหตุผล · auto: NCD ออกหน่วย / กรอกคงเหลือจริงแล้วยอดตามที่ระบบแนะนำ
+const OVER_REASONS = { more_patients: 'ผู้ป่วยเพิ่ม', outbreak: 'โรคระบาด', outreach: 'นัดล่วงหน้า/ออกหน่วย', stock_mismatch: 'ยอดระบบไม่ตรง', fear_shortage: 'กลัวยาขาด', other: 'อื่น ๆ' };
+const overQtyOf = (it) => Math.max(0, toNonNegativeNumber(it && (it.finalRequestedQty != null ? it.finalRequestedQty : it.dispenseQty)) - toNonNegativeNumber(it && it.systemSuggestedQty));
+const overReasonAuto = (it) => {
+  const over = overQtyOf(it); if (!(over > 0)) return '';
+  const ncds = toNonNegativeNumber(it.ncdsOutreachQty);
+  if (ncds > 0 && over <= ncds + 1e-9) return 'outreach';
+  const fin = toNonNegativeNumber(it.finalRequestedQty != null ? it.finalRequestedQty : it.dispenseQty);
+  if (it.actualStockTouched && fin <= toNonNegativeNumber(it.currentSuggestedQty) + 1e-9) return 'stock_mismatch';
+  return '';
+};
+const overReasonText = (it) => {
+  const k = String((it && it.over_reason) || ''); if (!k) return '';
+  const t = OVER_REASONS[k] || k; const note = String((it && it.over_reason_note) || '').trim();
+  return note ? t + ': ' + note : t;
+};
+// 3.3 ยอดใช้ รบ.301 ผิดปกติ: 0 ทั้งใบ · หรือ > 3 เท่า / < 1/3 ของค่ากลาง 6 รอบก่อน (ต้องมี ≥3 รอบ, ค่ากลาง ≥ 1 แพ็ก)
+const rb301HistoryReqs = (reqs, opts) => {
+  const o = opts || {}; const curKey = Number(o.year) * 100 + Number(o.month);
+  return (reqs || []).filter((r) => r && r.id !== o.excludeId && !['Cancelled', 'Draft', 'Rejected'].includes(String(r.status || ''))
+    && (Number(r.year) * 100 + Number(r.month)) < curKey)
+    .sort((a, b) => (Number(b.year) * 100 + Number(b.month)) - (Number(a.year) * 100 + Number(a.month))).slice(0, 6);
+};
+const rb301AnomalyFlags = (items, histReqs) => {
+  const usable = (items || []).filter((it) => it && String(it.type) !== '6');
+  const total = usable.reduce((s, it) => s + getRb301UsageQty(it), 0);
+  const out = { allZero: usable.length > 0 && !(total > 0), items: [] };
+  const rounds = histReqs || [];
+  if (!out.allZero && rounds.length >= 3) usable.forEach((it) => {
+    const vals = rounds.map((r) => { const x = (r.items || []).find((y) => String(y.drugId) === String(it.drugId)); return x ? getRb301UsageQty(x) : 0; });
+    const med = qtyMedian(vals); const pack = safePackSize(it.packSize);
+    if (!(med > 0) || med < pack) return;
+    const u = getRb301UsageQty(it);
+    if (u > med * 3) out.items.push({ drugId: String(it.drugId), name: String(it.name || ''), usage: u, median: med, kind: 'high', packSize: pack });
+    else if (u < med / 3) out.items.push({ drugId: String(it.drugId), name: String(it.name || ''), usage: u, median: med, kind: 'low', packSize: pack });
+  });
+  out.any = out.allZero || out.items.length > 0;
+  out.signature = out.allZero ? 'all_zero' : out.items.map((x) => x.kind + ':' + x.drugId).sort().join(',');
+  return out;
+};
+// 3.4 ที่มาของยอดในคลังยาของฉัน (lots หลัง effectiveLots): counted = ตรวจนับ/แก้ยอดหลังรับล็อตล่าสุด · assumed = หักให้เหลือ Target · system = ยอดระบบ (ยังไม่นับ)
+const stockSourceOfLots = (lots) => {
+  const ls = lots || []; if (!ls.length) return { kind: 'none', at: 0 };
+  const lastCount = Math.max(0, ...ls.map((l) => tsToMillis(l.manual_adjusted_at)));
+  const lastReceive = Math.max(0, ...ls.map((l) => tsToMillis(l.created_at || l.source_at)));
+  if (lastCount && lastCount >= lastReceive) return { kind: 'counted', at: lastCount };
+  if (ls.some((l) => toNonNegativeNumber(l.assumed_used_qty) > 0)) return { kind: 'assumed', at: 0 };
+  return { kind: 'system', at: 0 };
 };
 const receivedQtyOf = (it) => toNonNegativeNumber(it && it.urgentQty) + toNonNegativeNumber(it && it.predispQty);
 const regularQtyOf = (it, total) => Math.max(0, Math.round((toNonNegativeNumber(total != null ? total : (it && (it.requestQty != null ? it.requestQty : it.dispenseQty))) - receivedQtyOf(it)) * 1000) / 1000);

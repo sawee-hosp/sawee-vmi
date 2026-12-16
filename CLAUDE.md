@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.34.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.35.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -333,3 +333,13 @@
 - LINE: ใบคืนใหม่รวมในสรุปแอดมิน 15:00 (line-cron) · ตรวจรับครั้งแรก → line-notify `return_received` แจ้ง จนท. ครั้งเดียว/ใบ (`line_return_notified_at`)
 - rules v6.34: รพ.สต. สร้างได้เฉพาะ Submitted · ยกเลิกของตัวเองขณะ Submitted · ชี้แจงหลังตรวจรับ · ที่เหลือแอดมิน
 - tests/v634.js
+
+## v6.35 เฟส 3ก ควบคุมการเบิก (ใบ รพ.สต.)
+- 3.1 ขอเกินยอดแนะนำ (`dispenseQty > systemSuggestedQty`) ตอนกดส่งใบ → `OverReasonModal` (`#over-reason-modal`) เลือกเหตุผล `OVER_REASONS` (ผู้ป่วยเพิ่ม/โรคระบาด/นัดล่วงหน้า-ออกหน่วย/ยอดระบบไม่ตรง/กลัวยาขาด/อื่น ๆ ต้องระบุ) — ส่งไม่ได้จนเลือกครบ · Draft ไม่บังคับ
+  - auto (`overReasonAuto`): ส่วนเกินมาจาก NCD ออกหน่วย = outreach · กรอกคงเหลือจริงแล้วยอดตามที่ระบบแนะนำ = stock_mismatch (`over_reason_auto: true`)
+  - item: `over_reason`, `over_reason_note`, ยอดแนะนำ `systemSuggestedQty`, ยอดขอ `submittedDispenseQty`, ยอดอนุมัติ `approvedQty` (handleApprove) · แอดมินแก้ยอดเองไม่ต้องเลือกเหตุผล · ViewReqView แสดง "(เหตุผล)" หลังป้ายขอเพิ่ม · ใบเก่า = "ไม่ระบุเหตุผล (ใบเก่า)"
+- 3.2 ช่องคงเหลือจริง: ว่าง = "ยังไม่นับ (ระบบ X)" · กรอก = "นับได้ X" (0 = นับได้ 0) · `#stock-count-ymd` วันที่นับระดับใบ → `req.stock_count_ymd` + item `actualStockCountedYmd`
+- 3.3 `rb301AnomalyFlags` (shared.js) ตอนส่ง: ยอดใช้ 0 ทั้งใบ หรือ > 3 เท่า / < 1/3 ของค่ากลาง 6 รอบก่อน (`rb301HistoryReqs`, ต้อง ≥3 รอบ, ค่ากลาง ≥ 1 แพ็ก) → `Rb301AnomalyModal` (`#rb-anom-modal`) ยืนยัน + เหตุผล → ส่งได้ (ไม่ล็อก) · ใบเก็บ `rb301_anomaly` {all_zero, items, reason, signature} + `rb301_review:'pending'` (คง approved ถ้า signature เดิม) · หน้าตรวจไฟล์ รบ.301 แสดง "ยอดใช้ผิดปกติ · เหตุผล"
+- 3.4 คลังยาของฉัน: `stockSourceOfLots` → `StockSourceBadge` ✔ นับจริง (วันที่) / ≈ สมมติ = Target / ตามระบบ (ยังไม่นับ) บนการ์ด ตาราง รายละเอียด + แถบสรุป `#stock-source-legend` · ตัวกรองตาราง "ยังไม่นับจริง" (`#stock-filter-uncounted`)
+- ไม่แก้ข้อมูลย้อนหลัง · ไม่แก้ rules/Bridge · tests/v635.js
+

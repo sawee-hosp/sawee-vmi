@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.34.0"></script>
+  <script src="shared.js?v=6.35.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.34.0';
+      var need = '6.35.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -2419,6 +2419,15 @@ const ReturnDrugView = ({ ctx }) => {
       );
     };
 
+    // v6.35 3.4 ป้ายที่มาของยอดคงเหลือ: นับจริง / สมมติ = Target / ตามระบบ
+    const STOCK_SOURCE_LABEL = { counted: 'นับจริง', assumed: 'สมมติ = Target', system: 'ตามระบบ (ยังไม่นับ)', none: 'ไม่มีข้อมูล lot' };
+    const StockSourceBadge = ({ src, small }) => {
+      const k = (src && src.kind) || 'none';
+      const cls = k === 'counted' ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : k === 'assumed' ? 'bg-amber-100 text-amber-800 border-amber-300' : 'bg-slate-100 text-slate-600 border-slate-300';
+      const d = k === 'counted' && src.at ? new Date(src.at) : null;
+      const title = k === 'counted' ? 'ยอดจากการตรวจนับ/แก้ยอดจริง หลังรับล็อตล่าสุด' : k === 'assumed' ? 'ยังไม่ได้นับหลังรับยา — ระบบสมมติว่ามีเท่า Target Stock (หักล็อต EXP ใกล้สุดก่อน)' : k === 'system' ? 'ยังไม่ได้นับหลังรับยา — ใช้ยอดในระบบ (ไม่เกิน Target)' : '';
+      return <span title={title} className={`stock-src stock-src-${k} inline-block rounded border px-1 py-0.5 font-bold leading-none ${small ? 'text-[8px]' : 'text-[10px]'} ${cls}`}>{k === 'counted' ? '✔ ' : k === 'assumed' ? '≈ ' : ''}{STOCK_SOURCE_LABEL[k]}{d ? ' ' + d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' }) : ''}</span>;
+    };
     const MyStockView = ({ ctx }) => {
       const isAdmin = normalizeUserRole(ctx.currentUser?.role) === 'admin';
       const [adminHospId, setAdminHospId] = useState('');
@@ -2574,6 +2583,7 @@ const ReturnDrugView = ({ ctx }) => {
             allLots,activeLots,remaining,earliest,lotCount:activeLots.length,
             stockValue:(remaining/safePackSize(drug?.pack_size))*price,
             hasVirtualData:allLots.length>0,
+            stockSource:stockSourceOfLots(allLots),
             unresolvedGap, latestRecon, latestStockEvent
           };
         }).sort(sortDrugs);
@@ -2785,6 +2795,7 @@ const ReturnDrugView = ({ ctx }) => {
           const days = daysToExpiry(l.expiry);
           if (tableFilter === 'expired' && !(days !== null && days < 0)) return;
           if (tableFilter === 'le180' && !(days !== null && days >= 0 && days <= 180)) return;
+          if (tableFilter === 'uncounted' && item.stockSource?.kind === 'counted') return;
           if (q && !`${item.name} ${item.drugId} ${l.lot_no || ''} ${l.expiry || ''}`.toLowerCase().includes(q)) return;
           rows.push({ item, lot: l, days });
         }));
@@ -2956,6 +2967,7 @@ const ReturnDrugView = ({ ctx }) => {
             <div title="ลากเพื่อย้ายกล่องยา" className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded border border-slate-400/40 bg-white/60 text-[9px] text-slate-600"><i className="fa-solid fa-grip-vertical"></i></div>
             <div className="absolute left-1.5 top-1.5 max-w-[70%] break-words rounded border border-white/50 bg-white/55 px-1.5 py-0.5 text-[8px] font-bold leading-tight text-slate-600 [overflow-wrap:anywhere]">{item.drugId}</div>
             <div className={`min-h-[34px] break-words text-[11px] font-black leading-tight text-slate-900 [overflow-wrap:anywhere] ${zero?'opacity-60':''}`}>{item.name}</div>
+            <div className="mt-1"><StockSourceBadge src={item.stockSource} small /></div>
             <div className="mt-2 rounded-md border border-white/60 bg-white/55 p-1.5 text-center">
               <div className="text-[8px] font-bold text-slate-500">คงเหลือ</div>
               <div className={`break-words text-[15px] font-black leading-none text-slate-900 [overflow-wrap:anywhere] ${zero?'opacity-50':''}`}>{item.remaining.toLocaleString('th-TH')}</div>
@@ -3030,6 +3042,14 @@ const ReturnDrugView = ({ ctx }) => {
               <div className="text-[11px] text-slate-500 mt-1">ดู/แก้ Lot · วันหมดอายุ · คงเหลือ ให้ตรงของจริง</div>
             </button>
           </div>}
+          {stockTab==='current' && (() => { const c = { counted: 0, assumed: 0, system: 0 }; drugList.forEach(d => { const k = d.stockSource?.kind; if (c[k] !== undefined) c[k]++; });
+            return <div id="stock-source-legend" className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
+              <span className="font-bold">ที่มาของยอด:</span>
+              <StockSourceBadge src={{ kind: 'counted' }} /> <span id="stock-src-n-counted">{c.counted}</span> รายการ
+              <StockSourceBadge src={{ kind: 'assumed' }} /> <span id="stock-src-n-assumed">{c.assumed}</span> รายการ
+              <StockSourceBadge src={{ kind: 'system' }} /> <span id="stock-src-n-system">{c.system}</span> รายการ
+              <span className="text-slate-400">· ยอดที่ไม่ใช่ "นับจริง" เป็นค่าประมาณ — ตรวจนับได้ที่แท็บ "ตรวจนับ"</span>
+            </div>; })()}
 
           {stockTab==='count' ? (
             <div className="space-y-4" id="stock-count-view">
@@ -3071,7 +3091,7 @@ const ReturnDrugView = ({ ctx }) => {
             loadingStock?<div className="p-12 text-center text-cyan-600 font-bold"><i className="fa-solid fa-spinner fa-spin mr-2"></i>กำลังโหลดข้อมูลคลังยา...</div>:
             viewMode==='table' ? <div className="space-y-3" id="stock-table-view">
               <div className="flex flex-wrap items-center gap-2">
-                {[['all','ทั้งหมด'],['expired','หมดอายุแล้ว'],['le180','อายุ ≤ 180 วัน']].map(([k,label])=><button key={k} onClick={()=>setTableFilter(k)} className={`px-3 py-1.5 rounded-lg text-xs font-bold border ${tableFilter===k?(k==='expired'?'bg-red-600 text-white border-red-600':k==='le180'?'bg-amber-500 text-white border-amber-500':'bg-slate-800 text-white border-slate-800'):'bg-white text-slate-600 border-slate-200'}`}>{label}</button>)}
+                {[['all','ทั้งหมด'],['expired','หมดอายุแล้ว'],['le180','อายุ ≤ 180 วัน'],['uncounted','ยังไม่นับจริง']].map(([k,label])=><button key={k} id={`stock-filter-${k}`} onClick={()=>setTableFilter(k)} className={`px-3 py-1.5 rounded-lg text-xs font-bold border ${tableFilter===k?(k==='expired'?'bg-red-600 text-white border-red-600':k==='le180'?'bg-amber-500 text-white border-amber-500':'bg-slate-800 text-white border-slate-800'):'bg-white text-slate-600 border-slate-200'}`}>{label}</button>)}
                 <span className="mx-1 text-slate-300">|</span>
                 <span className="text-xs text-slate-500">เรียง:</span>
                 <button onClick={()=>setTableSort('location')} className={`px-3 py-1.5 rounded-lg text-xs font-bold border ${tableSort==='location'?'bg-emerald-600 text-white border-emerald-600':'bg-white text-slate-600 border-slate-200'}`}>ตามหมวด/ตำแหน่ง</button>
@@ -3084,7 +3104,7 @@ const ReturnDrugView = ({ ctx }) => {
                   <tbody>{tableRows.map(({item,lot,days})=>{
                     const ed=rowEdits[lot.id]||{}; const dirty=Object.keys(ed).length>0; const info=expiryInfo(lot.expiry,lot.remaining_qty);
                     return <tr key={lot.id} className={`border-t align-middle ${days!==null&&days<0?'bg-red-50':days!==null&&days<=180?'bg-amber-50/50':''}`}>
-                      <td className="p-2"><div className="font-bold text-slate-800">{item.name}</div><div className="text-[10px] text-slate-400 font-mono">{item.drugId} · {item.unit||'หน่วย'}</div></td>
+                      <td className="p-2"><div className="font-bold text-slate-800">{item.name}</div><div className="text-[10px] text-slate-400 font-mono">{item.drugId} · {item.unit||'หน่วย'}</div><StockSourceBadge src={item.stockSource} /></td>
                       <td className="p-2"><input value={ed.lot!==undefined?ed.lot:(lot.lot_no||'')} onChange={e=>setRowEdit(lot.id,'lot',e.target.value)} className="w-full border rounded-lg px-2 py-1 font-mono text-sm" /></td>
                       <td className="p-2"><input type="date" value={ed.exp!==undefined?ed.exp:toInputDate(lot.expiry)} onChange={e=>setRowEdit(lot.id,'exp',e.target.value)} className="w-full border rounded-lg px-2 py-1 text-sm" /><span className={`inline-flex mt-1 rounded-full border px-2 py-0.5 text-[10px] font-black ${info.cls}`}>{info.text}</span></td>
                       <td className="p-2 text-right"><input type="number" min="0" value={ed.qty!==undefined?ed.qty:toNonNegativeNumber(lot.remaining_qty)} onChange={e=>setRowEdit(lot.id,'qty',e.target.value)} className="w-24 border rounded-lg px-2 py-1 text-right font-black" />{lot.assumed_used_qty>0&&<div className="text-[9px] text-slate-400 mt-0.5" title="ระบบสมมติว่าใช้ไปแล้วตาม Target Stock">ระบบหักแล้ว {toNonNegativeNumber(lot.assumed_used_qty).toLocaleString('th-TH')}</div>}</td>
@@ -3126,7 +3146,7 @@ const ReturnDrugView = ({ ctx }) => {
           {detailItem&&<Modal title="รายละเอียดสต็อกยา" isOpen={true} onClose={()=>{setDetailItem(null);setShowDepletedLots(false)}} maxWidth="max-w-5xl">
             <div className="space-y-5">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 rounded-2xl bg-slate-900 text-white p-5">
-                <div><div className="text-2xl font-black">{detailItem.name}</div><div className="font-mono text-xs text-slate-300 mt-1">{detailItem.drugId} • {detailItem.unit||'หน่วย'}</div></div>
+                <div><div className="text-2xl font-black">{detailItem.name}</div><div className="font-mono text-xs text-slate-300 mt-1">{detailItem.drugId} • {detailItem.unit||'หน่วย'}</div><div className="mt-1"><StockSourceBadge src={detailItem.stockSource} /></div></div>
                 <div className="text-right"><div className="text-xs text-emerald-200 font-bold">ยอดคงเหลือ</div><div className="text-5xl font-black text-emerald-300">{detailItem.remaining.toLocaleString('th-TH')}</div></div>
               </div>
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -3190,12 +3210,66 @@ const ReturnDrugView = ({ ctx }) => {
         </Modal>
       );
     };
+    // v6.35 3.1 ขอเกินยอดแนะนำต้องเลือกเหตุผล (อื่น ๆ ต้องระบุ)
+    const OverReasonModal = ({ rows, onClose, onApply }) => {
+      const [pick, setPick] = useState({});
+      const setRow = (id, patch) => setPick(x => ({ ...x, [id]: { ...(x[id] || {}), ...patch } }));
+      const setAll = (reason) => { if (!reason) return; setPick(x => { const n = { ...x }; rows.forEach(r => { n[r.drugId] = { ...(n[r.drugId] || {}), reason }; }); return n; }); };
+      const rowOk = (r) => { const p = pick[r.drugId] || {}; return !!p.reason && (p.reason !== 'other' || safeText(p.note).trim().length >= 3); };
+      const done = rows.every(rowOk);
+      const apply = () => { const out = {}; rows.forEach(r => { const p = pick[r.drugId]; out[r.drugId] = { reason: p.reason, note: safeText(p.note).trim() }; }); onApply(out); };
+      return (
+        <Modal isOpen onClose={onClose} title="ขอเกินจำนวนที่ระบบแนะนำ — เลือกเหตุผล" maxWidth="max-w-3xl">
+          <div className="space-y-3" id="over-reason-modal">
+            <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-sm text-red-900"><i className="fa-solid fa-circle-exclamation mr-1"></i>รายการต่อไปนี้ขอมากกว่าที่ระบบแนะนำ กรุณาเลือกเหตุผลทุกรายการ (เลือก "อื่น ๆ" ต้องพิมพ์ระบุ) — ระบบเก็บยอดแนะนำ ยอดที่ขอ และเหตุผล ให้แอดมินพิจารณาอนุมัติ</div>
+            {rows.length > 1 && <div className="flex items-center gap-2 text-sm"><span className="font-bold">ใช้เหตุผลเดียวกันทุกรายการ:</span>
+              <select id="over-reason-all" defaultValue="" onChange={e => setAll(e.target.value)} className="border rounded-lg px-2 py-1"><option value="">— เลือก —</option>{Object.entries(OVER_REASONS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select></div>}
+            {rows.map(r => { const p = pick[r.drugId] || {};
+              return <div key={r.drugId} className={`border rounded-xl p-3 space-y-2 over-reason-row ${rowOk(r) ? 'border-emerald-300' : ''}`} data-id={r.drugId}>
+                <div className="font-bold">{r.name} <span className="text-xs text-slate-400 font-mono">{r.drugId}</span></div>
+                <div className="text-sm">ระบบแนะนำ <b>{formatQty(r.suggested, r.packSize)}</b> · ขอ <b className="text-red-600">{formatQty(r.requested, r.packSize)}</b> · เกิน <b className="text-red-600">{formatQty(Math.max(0, r.requested - r.suggested), r.packSize)}</b> <span className="text-xs text-slate-400">({r.unit || 'หน่วยย่อย'} · บรรจุ {safePackSize(r.packSize)})</span></div>
+                <div className="flex flex-wrap gap-2 items-center">
+                  <select className="over-reason-sel border rounded-lg px-2 py-1 text-sm" value={p.reason || ''} onChange={e => setRow(r.drugId, { reason: e.target.value })}><option value="">— เลือกเหตุผล —</option>{Object.entries(OVER_REASONS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
+                  <input className="over-reason-note border rounded-lg px-2 py-1 text-sm flex-1 min-w-[200px]" maxLength={200} value={p.note || ''} onChange={e => setRow(r.drugId, { note: e.target.value })} placeholder={p.reason === 'other' ? 'ระบุเหตุผล (จำเป็น)' : 'รายละเอียดเพิ่มเติม (ไม่บังคับ)'} />
+                </div>
+              </div>; })}
+            <div className="flex justify-end gap-2">
+              <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-100 font-bold">กลับไปแก้จำนวน</button>
+              <button id="over-reason-go" onClick={apply} disabled={!done} className="px-5 py-2 rounded-xl bg-emerald-600 text-white font-bold disabled:opacity-40">บันทึกเหตุผล ส่งใบต่อ</button>
+            </div>
+          </div>
+        </Modal>
+      );
+    };
+    // v6.35 3.3 ยอดใช้ รบ.301 ผิดปกติ — ยืนยันพร้อมเหตุผล ส่งได้ (แอดมินตรวจภายหลัง)
+    const Rb301AnomalyModal = ({ anom, onClose, onApply }) => {
+      const [reason, setReason] = useState('');
+      const ok = reason.trim().length >= 5;
+      return (
+        <Modal isOpen onClose={onClose} title="ยอดใช้ รบ.301 ผิดปกติ" maxWidth="max-w-3xl">
+          <div className="space-y-3" id="rb-anom-modal">
+            <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 text-sm text-amber-900"><i className="fa-solid fa-triangle-exclamation mr-1"></i>
+              {anom.allZero ? <b>ยอดใช้จาก รบ.301 เป็น 0 ทั้งใบ</b> : <b>ยอดใช้ {anom.items.length} รายการ ต่างจากค่ากลาง 6 รอบก่อนมาก (เกิน 3 เท่า หรือต่ำกว่า 1/3)</b>}
+              <div className="mt-1">ตรวจไฟล์ รบ.301 อีกครั้ง ถ้าถูกต้องให้ระบุเหตุผล — ส่งใบได้ ใบจะถูกทำเครื่องหมาย "รอแอดมินตรวจ"</div></div>
+            {!anom.allZero && <div className="max-h-64 overflow-auto border rounded-xl"><table className="w-full text-sm"><thead className="bg-slate-100 text-xs"><tr><th className="p-2 text-left">ยา</th><th className="p-2 text-right">ยอดใช้รอบนี้</th><th className="p-2 text-right">ค่ากลาง 6 รอบ</th><th className="p-2">ลักษณะ</th></tr></thead>
+              <tbody>{anom.items.map(x => <tr key={x.drugId} className="border-t rb-anom-row" data-id={x.drugId}><td className="p-2">{x.name} <span className="text-xs text-slate-400 font-mono">{x.drugId}</span></td><td className="p-2 text-right font-bold">{formatQty(x.usage, x.packSize)}</td><td className="p-2 text-right">{formatQty(x.median, x.packSize)}</td><td className={`p-2 text-center font-bold ${x.kind === 'high' ? 'text-red-600' : 'text-blue-600'}`}>{x.kind === 'high' ? 'สูงผิดปกติ' : 'ต่ำผิดปกติ'}</td></tr>)}</tbody></table></div>}
+            <textarea id="rb-anom-reason" value={reason} onChange={e => setReason(e.target.value)} maxLength={500} rows={3} className="w-full border rounded-xl p-2 text-sm" placeholder="เหตุผล เช่น เดือนนี้ไม่มีผู้ป่วยมารับยา / มีออกหน่วยเพิ่ม / ไฟล์ export ถูกต้องแล้ว" />
+            <div className="flex justify-end gap-2">
+              <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-100 font-bold">กลับไปตรวจไฟล์</button>
+              <button id="rb-anom-go" onClick={() => onApply(reason.trim())} disabled={!ok} className="px-5 py-2 rounded-xl bg-amber-600 text-white font-bold disabled:opacity-40">ยืนยันยอดถูกต้อง ส่งใบต่อ</button>
+            </div>
+          </div>
+        </Modal>
+      );
+    };
 const CreateReqView = ({ ctx, round = null }) => {
       const hospId = ctx.targetUploadHosp || ctx.currentUser.hospital_id; 
       const isAdmin = ctx.currentUser.role === 'admin';
       const today = new Date();
       const hasExistingReq = !!ctx.editReqId;
       const editingReq = ctx.editReqId ? ctx.findReq(ctx.editReqId) : null;
+      // v6.35 3.2 วันที่นับคงเหลือจริง (ระดับใบ) — ประทับลงรายการที่กรอกคงเหลือจริง
+      const [stockCountYmd, setStockCountYmd] = useState(() => safeText(editingReq?.stock_count_ymd) || toYmd(new Date()));
       // v6.0 รอบเบิกที่แอดมินกำหนด: เลขใบ/วันที่ในใบเบิกยึดตามรอบ ไม่ขึ้นกับวันที่กรอก
       const activeRound = round || (editingReq?.round_id ? { id: editingReq.round_id, round_no: editingReq.round_no ?? editingReq.fiscal_term, round_date: editingReq.round_date, fiscal_year: editingReq.fiscal_year } : null);
       const roundFields = activeRound ? { round_id: String(activeRound.id), round_no: toNonNegativeInt(activeRound.round_no, 1), round_date: safeText(activeRound.round_date) } : {};
@@ -3781,6 +3855,18 @@ const CreateReqView = ({ ctx, round = null }) => {
          scrollToDrugRow(inserted.drugId);
       };
 
+      // v6.35 ฟิลด์ระดับใบ: วันที่นับ (3.2) + ยอดใช้ผิดปกติ (3.3 ส่งให้แอดมินตรวจ ไม่ล็อก)
+      const phase3ReqFields = (current) => {
+        const out = {};
+        const touched = items.some(i => i.actualStockTouched);
+        if (touched) out.stock_count_ymd = safeText(stockCountYmd); else if (current) out.stock_count_ymd = '';
+        const an = rbAnomRef.current;
+        if (an && an.reason) {
+          out.rb301_anomaly = { all_zero: !!an.allZero, items: (an.items || []).slice(0, 50).map(x => ({ drugId: x.drugId, name: x.name, usage: x.usage, median: x.median, kind: x.kind })), reason: safeText(an.reason).slice(0, 500), signature: an.signature, confirmed_at: new Date().toISOString(), confirmed_by_name: safeText(ctx.currentUser?.name) };
+          if (!(current && current.rb301_review === 'approved' && current.rb301_anomaly && current.rb301_anomaly.signature === an.signature)) out.rb301_review = 'pending';
+        } else if (current && current.rb301_anomaly) out.rb301_anomaly = null;
+        return out;
+      };
       const executeSubmit = async (saveStatus = 'Pending', navigateAfter = true) => {
          let uploadFailed = false;
          let savedReqForLocal = null;
@@ -3823,6 +3909,13 @@ const CreateReqView = ({ ctx, round = null }) => {
               locked.extraDispenseQtyAtSubmit = Math.max(0, lockedDelta);
               const emq = emQtyOf(item.drugId);
               if (emq > 0) { locked.emergencyQty = emq; locked.emergencyInStock = true; } else { delete locked.emergencyQty; delete locked.emergencyInStock; }
+              // v6.35 3.1 เหตุผลขอเกินยอดแนะนำ · 3.2 วันที่นับคงเหลือจริง
+              delete locked.over_reason; delete locked.over_reason_note; delete locked.over_reason_auto; delete locked.actualStockCountedYmd;
+              if (locked.requestMore > 0) {
+                const ov = overStateOf({ ...item, ...locked, over_reason: item.over_reason, over_reason_note: item.over_reason_note, over_reason_auto: item.over_reason_auto });
+                if (ov) { locked.over_reason = safeText(ov.reason); locked.over_reason_note = safeText(ov.note).slice(0, 200); locked.over_reason_auto = !!ov.auto; }
+              }
+              if (locked.actualStockTouched) locked.actualStockCountedYmd = safeText(stockCountYmd);
               return locked;
            }).filter(item => item.drugId);
 
@@ -3898,6 +3991,7 @@ const CreateReqView = ({ ctx, round = null }) => {
                  };
                  if (fileUrl) payload.excel_url = fileUrl;
                  if (excelFile && importData.rbMeta) Object.assign(payload, rb301MetaFields(importData));
+                 Object.assign(payload, phase3ReqFields(current));
                  tx.update(reqRef, payload);
                  auditDetails = { hospital_id: current.hospitalId, month: current.month, year: current.year, fiscal_year:resolvedFiscalYear, fiscal_term:resolvedFiscalTerm, requisition_no:resolvedRequisitionNo, revision: payload.revision };
                });
@@ -3965,6 +4059,7 @@ savedNewIdRef.current = newId;
                is_printed: false,
                excel_url: fileUrl || '',
                ...(excelFile && importData.rbMeta ? rb301MetaFields(importData) : {}),
+               ...phase3ReqFields(null),
                items: sanitizedItems,
                skipped_items: skipped,
                created_by_uid: ctx.currentUser?.uid || '',
@@ -4041,8 +4136,24 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
       };
 
       const [qtyFlags, setQtyFlags] = useState(null);
+      // v6.35 เฟส 3ก: เหตุผลขอเกินยอดแนะนำ (3.1) · ยอดใช้ รบ.301 ผิดปกติ (3.3) — เก็บใน ref กัน closure ค้าง
+      const [overRows, setOverRows] = useState(null);
+      const [rbAnom, setRbAnom] = useState(null);
+      const overReasonsRef = useRef({});
+      const rbAnomRef = useRef(null);
+      const overStateOf = (it) => {
+        const pick = overReasonsRef.current[String(it.drugId)];
+        if (pick && pick.reason) return pick;
+        if (it.over_reason && !it.over_reason_auto) return { reason: it.over_reason, note: safeText(it.over_reason_note) };
+        const auto = overReasonAuto(it);
+        return auto ? { reason: auto, note: '', auto: true } : null;
+      };
+      const overCandidates = () => items.filter(i => String(i.type) !== '6' && !i.isDiscontinued && !isDrugDiscontinued(ctx.findDrug(i.drugId)) && overQtyOf(i) > 0);
+      const rbHistReqs = () => rb301HistoryReqs((ctx.appDb.requisitions || []).filter(r => String(r.hospitalId) === String(hospId)), { excludeId: editingReq?.id, month: currentMonth, year: currentYear });
       const handleSubmitPreCheck = (skipQtyCheck) => {
-         if (skipQtyCheck !== true) skipQtyCheck = false;
+         // stage: undefined = ตรวจทั้งหมด · true/'over' = ข้ามดักหน่วย · 'rb' = ข้ามเหตุผลขอเกิน · 'confirm' = ข้ามทุกขั้น
+         const stage = skipQtyCheck === true ? 'over' : (typeof skipQtyCheck === 'string' ? skipQtyCheck : '');
+         skipQtyCheck = !!stage;
          if (isSubmitting) return;
          if (duplicateCreateBlocked) return ctx.showToast(`เดือนนี้มีใบเบิกอยู่แล้ว (${existingReqForMonth.id}) กรุณาลบอันเก่าออกก่อน`, 'error');
          if(!excelFile && !uploadedExcelUrl && !editingReq?.excel_url && !isAdmin) return ctx.showToast('กรุณาแนบไฟล์ รบ.301 (.xlsx) เพื่อใช้เป็นหลักฐานประกอบการเบิก', 'error');
@@ -4055,9 +4166,21 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
            const flags = qtyCheckFlags(items.filter(i => i.manualQtyOverride || i.isAdjusted).map(i => ({ drugId: String(i.drugId), name: i.name, unit: i.unit, packSize: i.packSize, isUnpacked: !!i.isUnpacked, qty: toNonNegativeNumber(i.finalRequestedQty ?? i.dispenseQty) })), hist, 'h:' + hospId);
            if (flags.length) return setQtyFlags(flags);
          }
+         if (stage !== 'rb' && stage !== 'confirm') {
+           const need = overCandidates().filter(i => !overStateOf(i));
+           if (need.length) return setOverRows(need.map(i => ({ drugId: String(i.drugId), name: i.name, unit: i.unit, packSize: i.packSize, suggested: toNonNegativeNumber(i.systemSuggestedQty), requested: toNonNegativeNumber(i.finalRequestedQty ?? i.dispenseQty) })));
+         }
+         if (stage !== 'confirm') {
+           const an = rb301AnomalyFlags(items, rbHistReqs());
+           const prev = editingReq?.rb301_anomaly;
+           if (!an.any) rbAnomRef.current = null;
+           else if (rbAnomRef.current && rbAnomRef.current.signature === an.signature && rbAnomRef.current.reason) { /* ยืนยันแล้วในรอบนี้ */ }
+           else if (prev && prev.signature === an.signature && safeText(prev.reason)) rbAnomRef.current = { ...an, reason: safeText(prev.reason) };
+           else return setRbAnom(an);
+         }
          ctx.setConfirmDialog({
             title: excelFile && importData.rbCheck?.status === 'wrong' ? '⚠ ไฟล์ รบ.301 อาจผิดรอบ — ยืนยันส่ง?' : 'ยืนยันการส่งใบเบิก?',
-            message: (excelFile && importData.rbCheck && importData.rbCheck.status !== 'ok' ? importData.rbCheck.text + '\n(ส่งได้ — ใบจะถูกทำเครื่องหมาย "รอแอดมินตรวจ" ไฟล์ รบ.301)\n\n' : '') + 'กรุณาตรวจสอบข้อมูลให้ครบถ้วน ยืนยันการส่งข้อมูลเข้าระบบหรือไม่?',
+            message: (excelFile && importData.rbCheck && importData.rbCheck.status !== 'ok' ? importData.rbCheck.text + '\n(ส่งได้ — ใบจะถูกทำเครื่องหมาย "รอแอดมินตรวจ" ไฟล์ รบ.301)\n\n' : '') + (rbAnomRef.current ? 'ยอดใช้ รบ.301 ผิดปกติ — ยืนยันแล้ว ใบจะส่งให้แอดมินตรวจ\n\n' : '') + 'กรุณาตรวจสอบข้อมูลให้ครบถ้วน ยืนยันการส่งข้อมูลเข้าระบบหรือไม่?',
             icon: 'fa-paper-plane',
             confirmText: 'ส่งใบเบิก',
             onConfirm: () => {
@@ -4315,6 +4438,7 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
             <div className="no-print mb-2 text-[11px] text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
               <span><i className="fa-solid fa-circle-info mr-1"></i>เมื่อกด <b>แก้ไข</b> ให้กรอกตามหน่วยของยา เช่น หากหน่วยเป็นเม็ด ให้กรอก 2,500 เม็ด</span>
               <span>• ระบบปัดจำนวนจ่ายให้ครบ Pack / รอบเติมอัตโนมัติ</span>
+              {showCalc && <label className="flex items-center gap-1 text-cyan-800 font-bold" title="วันที่ตรวจนับยอดคงเหลือจริง (ประทับลงทุกรายการที่กรอก)">• วันที่นับคงเหลือจริง <input id="stock-count-ymd" type="date" value={stockCountYmd} max={toYmd(new Date())} onChange={e => { setStockCountYmd(e.target.value || toYmd(new Date())); markDirty(); }} className="h-6 border border-cyan-300 rounded px-1 text-[11px]" /> <span className="font-normal text-slate-500">ช่องว่าง = ยังไม่นับ · 0 = นับได้ 0</span></label>}
             </div>
 
             {(priceChangedItems.length > 0 || packChangedItems.length > 0) && <div className="no-print mb-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900"><div className="font-black"><i className="fa-solid fa-triangle-exclamation mr-2"></i>ข้อมูล INVS ต่างจากใบเบิกครั้งก่อน</div><div className="mt-1 flex flex-wrap gap-x-4 gap-y-1"><span>ราคาเปลี่ยน <b>{priceChangedItems.length}</b> รายการ</span><span>Pack เปลี่ยน <b>{packChangedItems.length}</b> รายการ</span></div><div className="mt-1 text-amber-700">เป็นการแจ้งเตือนเท่านั้น ระบบใช้ราคาและ Pack ปัจจุบันจาก INVS และไม่ขัดขวางการส่งใบเบิก</div></div>}
@@ -4377,6 +4501,7 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
                           <td className="font-semibold text-left pl-1 whitespace-normal">
                             {item.name}
                             {!isDiscontinued && !isDisabled && badge?.type === 'more' && <span className="no-print ml-1 text-[10px] font-bold text-red-600 border border-red-200 bg-red-50 px-1 rounded">ขอเพิ่ม</span>}
+                            {!isDiscontinued && !isDisabled && badge?.type === 'more' && (overReasonsRef.current[String(item.drugId)] || item.over_reason) && <span className="no-print over-reason-tag ml-1 text-[9px] text-red-700">({overReasonText(overReasonsRef.current[String(item.drugId)] ? { over_reason: overReasonsRef.current[String(item.drugId)].reason, over_reason_note: overReasonsRef.current[String(item.drugId)].note } : item)})</span>}
                             {!isDiscontinued && !isDisabled && badge?.type === 'less' && <span className="no-print ml-1 text-[10px] font-bold text-blue-600 border border-blue-200 bg-blue-50 px-1 rounded">ขอลด</span>}
                             {isDiscontinued && <span className="ml-1 text-[9px] font-bold text-slate-700 border border-slate-400 bg-slate-100 rounded px-1">{drugLockLabelOf(drug, item)}</span>}
                            
@@ -4399,11 +4524,13 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
                           {showCalc && <td className="no-print text-center">
                             {(isVaccine || isDisabled || isDiscontinued) ? '-' : editingActualDrugId === item.drugId ? (
                               <div className="flex flex-col items-center gap-1">
-                                <input autoFocus type="number" min="0" step="1" value={item.actualStockTouched ? (item.actualStock ?? '') : actualStockDisplay} onChange={e=>handleActualStockChange(item.drugId,e.target.value)} onKeyDown={e=>{if(e.key==='Enter') handleActualStockCommit(item.drugId)}} className="w-24 text-center border border-cyan-400 rounded px-1 py-0.5 font-bold text-cyan-800 outline-none" title={`กรอกเป็น ${displayUnit}`} />
+                                <input autoFocus type="number" min="0" step="1" value={item.actualStockTouched ? (item.actualStock ?? '') : ''} placeholder={`ระบบ ${actualStockDisplay}`} onChange={e=>handleActualStockChange(item.drugId,e.target.value)} onKeyDown={e=>{if(e.key==='Enter') handleActualStockCommit(item.drugId)}} className="w-24 text-center border border-cyan-400 rounded px-1 py-0.5 font-bold text-cyan-800 outline-none" title={`กรอกเป็น ${displayUnit}`} />
                                 <button onClick={()=>handleActualStockCommit(item.drugId)} className="text-[9px] font-bold text-cyan-700">ตกลง</button>
                               </div>
                             ) : (
-                              <div className="flex items-center justify-center gap-1 whitespace-nowrap"><span>{formatQty(actualStockDisplay,item.packSize)}</span><button onClick={()=>setEditingActualDrugId(item.drugId)} className="text-[9px] text-cyan-700 font-bold hover:underline"><i className="fa-solid fa-pen mr-0.5"></i>แก้ไข</button></div>
+                              <div className="flex items-center justify-center gap-1 whitespace-nowrap">{item.actualStockTouched
+                                ? <span className="stock-counted font-bold text-cyan-800" title={`นับจริง ${stockCountYmd}`}>นับได้ {formatQty(toNonNegativeNumber(item.actualStock),item.packSize)}</span>
+                                : <span className="stock-uncounted text-slate-400" title="ยังไม่ได้นับ — ใช้ยอดระบบคำนวณ">ยังไม่นับ <span className="text-[9px]">(ระบบ {formatQty(actualStockDisplay,item.packSize)})</span></span>}<button onClick={()=>setEditingActualDrugId(item.drugId)} className="text-[9px] text-cyan-700 font-bold hover:underline"><i className="fa-solid fa-pen mr-0.5"></i>แก้ไข</button></div>
                             )}
                           </td>}
 
@@ -4450,6 +4577,13 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
                   if (!changes.size) return handleSubmitPreCheck(true);
                   setItems(prev => prev.map(i => changes.has(String(i.drugId)) ? recalcWorkingItem(i, { finalRequestedQty: normalizeDispenseQty(changes.get(String(i.drugId)), i), manualQtyOverride: true }) : i));
                   ctx.showToast('เปลี่ยนเป็นหน่วยแพ็กแล้ว — ตรวจยอดแล้วกด "ส่งใบเบิก" อีกครั้ง'); }} />}
+                {overRows && <OverReasonModal rows={overRows} onClose={() => setOverRows(null)} onApply={(picks) => {
+                  setOverRows(null);
+                  overReasonsRef.current = { ...overReasonsRef.current, ...picks };
+                  setItems(prev => prev.map(i => picks[String(i.drugId)] ? { ...i, over_reason: picks[String(i.drugId)].reason, over_reason_note: picks[String(i.drugId)].note || '', over_reason_auto: false } : i));
+                  handleSubmitPreCheck('rb'); }} />}
+                {rbAnom && <Rb301AnomalyModal anom={rbAnom} onClose={() => setRbAnom(null)} onApply={(reason) => {
+                  rbAnomRef.current = { ...rbAnom, reason }; setRbAnom(null); handleSubmitPreCheck('confirm'); }} />}
                 <button onClick={() => handleSubmitPreCheck()} disabled={isSubmitting} className="h-10 px-5 rounded-lg bg-emerald-600 text-white font-bold hover:bg-emerald-700 disabled:opacity-50"><i className="fa-solid fa-paper-plane mr-2"></i>{isSubmitting?'กำลังบันทึก...':'ส่งใบเบิก'}</button>
               </div>
             </div>
@@ -5539,6 +5673,7 @@ const ViewReqView = ({ ctx }) => {
           item.submittedDispenseQty = toNonNegativeNumber(item.submittedDispenseQty || raw.submittedDispenseQty || raw.dispenseQty);
           item.requestedExtraQty = toNonNegativeNumber(item.requestedExtraQty ?? raw.requestMore);
           item.approvedExtraQty = Math.max(0, toNonNegativeNumber(item.dispenseQty) - item.systemSuggestedQty);
+          item.approvedQty = toNonNegativeNumber(item.dispenseQty); // v6.35 3.1 ยอดที่แอดมินอนุมัติ
           item.approvedExtraValue = (item.approvedExtraQty / safePackSize(item.packSize)) * toNonNegativeNumber(item.price);
           item.usageValueSnapshot = getUsageItemValue(item);
           item.analytics_schema = 1;
@@ -6154,6 +6289,7 @@ const ViewReqView = ({ ctx }) => {
                                      {it.name} 
                                      {/* ⭐️ ป้าย (ขอเพิ่ม) สีแดง */}
                                      {!isDiscontinued && !isDisabled && it.requestMore > 0 && <span className="text-red-600 font-bold ml-1 text-[11px] border border-red-200 bg-red-50 px-1 rounded">ขอเพิ่ม</span>}
+                                     {!isDiscontinued && !isDisabled && it.requestMore > 0 && <span className="no-print over-reason-view ml-1 text-[10px] text-red-700" title={`แนะนำ ${formatQty(toNonNegativeNumber(it.systemSuggestedQty), it.packSize)} · ขอ ${formatQty(toNonNegativeNumber(it.submittedDispenseQty ?? it.finalRequestedQty ?? it.dispenseQty), it.packSize)}${it.approvedQty != null ? ' · อนุมัติ ' + formatQty(toNonNegativeNumber(it.approvedQty), it.packSize) : ''}`}>({it.over_reason ? overReasonText(it) : 'ไม่ระบุเหตุผล (ใบเก่า)'})</span>}
                                      {!isDiscontinued && !isDisabled && it.requestLess > 0 && <span className="text-blue-600 font-bold ml-1 text-[11px] border border-blue-200 bg-blue-50 px-1 rounded">ขอลด</span>}
                                      {isDiscontinued && <span className="text-slate-700 font-bold ml-1 text-[9px] border border-slate-400 bg-slate-100 rounded px-1">{drugLockLabelOf(drug, it)}</span>}
                                      {isVaccine && <span className="text-red-600 font-bold ml-1 text-[9px] border border-red-300 bg-red-50 rounded px-1">ไม่ร่วมระบบเบิก</span>}
@@ -9706,6 +9842,7 @@ const AdminConfigView = ({ ctx }) => {
                   <td className="p-2 whitespace-nowrap space-x-1">
                     {r.rb301_review === 'pending' && <button onClick={() => markReviewed(r)} className="rb-review px-3 py-1 rounded-lg bg-amber-500 text-white font-bold text-xs" title="ช่วงวันที่ไม่ตรงรอบ — ส่งได้แต่รอแอดมินตรวจ">รอแอดมินตรวจ → ตรวจแล้ว</button>}
                     {r.rb301_review === 'approved' && <span className="text-[11px] text-emerald-700 font-bold">✔ แอดมินตรวจแล้ว</span>}
+                    {r.rb301_anomaly && <div className="rb-anom-note text-[11px] text-amber-800 whitespace-normal max-w-xs" title={(r.rb301_anomaly.items || []).map(x => `${x.name}: ${x.usage} (ค่ากลาง ${x.median}) ${x.kind === 'high' ? 'สูง' : 'ต่ำ'}`).join('\n')}><b>ยอดใช้ผิดปกติ</b> {r.rb301_anomaly.all_zero ? '(0 ทั้งใบ)' : `(${(r.rb301_anomaly.items || []).length} รายการ)`} · เหตุผล: {r.rb301_anomaly.reason}</div>}
                     {r.excel_url ? <button onClick={() => setOpenId(openId === r.id ? null : r.id)} className="rb-open px-3 py-1 rounded-lg bg-emerald-600 text-white font-bold text-xs">{openId === r.id ? 'ปิด' : 'เปิด'}</button> : <span className="text-xs text-slate-400">ไม่มีไฟล์</span>}
                     <label className="px-3 py-1 rounded-lg border text-xs font-bold cursor-pointer">ตรวจกับไฟล์<input type="file" accept=".xls,.xlsx" className="hidden rb-file" onChange={e => onFile(r, e.target.files[0])} /></label>
                   </td></tr>; })}

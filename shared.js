@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.35.0';
+const APP_VERSION = '6.36.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1175,6 +1175,83 @@ const stockSourceOfLots = (lots) => {
   if (lastCount && lastCount >= lastReceive) return { kind: 'counted', at: lastCount };
   if (ls.some((l) => toNonNegativeNumber(l.assumed_used_qty) > 0)) return { kind: 'assumed', at: 0 };
   return { kind: 'system', at: 0 };
+};
+// ===== v6.36 เฟส 3ข: 3.5 บันทึกยาขาด (ห้ามเก็บชื่อ/HN/เลขบัตรผู้ป่วย) · 3.6 รายงานควบคุมการเบิก
+const SHORTAGE_IMPACTS = { none: 'ไม่มีผลต่อผู้ป่วย', wait: 'ผู้ป่วยต้องรอ/นัดมารับใหม่', substitute: 'ให้ยาทดแทน', referred: 'ให้ไปรับที่ รพ./ส่งต่อ', missed: 'ผู้ป่วยขาดยา', other: 'อื่น ๆ' };
+const SHORTAGE_ACTIONS = { borrow: 'ยืมจาก รพ.สต. อื่น', emergency: 'เบิกใบ ฉ', hospital: 'ให้ผู้ป่วยไปรับที่ รพ.', substitute: 'ใช้ยาทดแทน', wait: 'รอรอบเบิกถัดไป', other: 'อื่น ๆ' };
+// คืนข้อความเตือนถ้าข้อความอาจมีข้อมูลระบุตัวผู้ป่วย (เลขบัตร 13 หลัก · ตัวเลขยาว ≥6 หลัก (HN) · คำว่า HN/CID · คำนำหน้าชื่อ)
+const shortagePhiCheck = (text) => {
+  const t = String(text || ''); if (!t.trim()) return '';
+  const digitsOnly = t.replace(/[\s-]/g, '');
+  if (/\d{13}/.test(digitsOnly)) return 'พบตัวเลข 13 หลัก (อาจเป็นเลขบัตรประชาชน)';
+  if (/\d{6,}/.test(t)) return 'พบตัวเลขยาว 6 หลักขึ้นไป (อาจเป็น HN)';
+  if (/(^|[^a-z])(hn|cid|an)\s*[:.#]?\s*\d/i.test(t)) return 'พบ HN/AN/CID';
+  if (/(นางสาว|นาย|นาง|น\.ส\.|ด\.ช\.|ด\.ญ\.|เด็กชาย|เด็กหญิง)\s*[ก-๙]{2,}/.test(t)) return 'พบคำนำหน้าชื่อ (อาจเป็นชื่อผู้ป่วย)';
+  return '';
+};
+const shortageErrors = (d) => {
+  const e = [];
+  if (!d || !String(d.hospitalId || '')) e.push('ไม่ระบุ รพ.สต.');
+  if (!d || !String(d.drugId || '')) e.push('ไม่ระบุยา');
+  if (!d || !/^\d{4}-\d{2}-\d{2}$/.test(String(d.start_ymd || ''))) e.push('ไม่ระบุวันที่เริ่มขาด');
+  const days = Number(d && d.days_short);
+  if (!Number.isFinite(days) || days < 0 || days > 366) e.push('จำนวนวันที่ขาดไม่ถูกต้อง (0–366)');
+  if (!d || !SHORTAGE_IMPACTS[d.patient_impact]) e.push('ไม่ระบุผลต่อผู้ป่วย');
+  if (!d || !SHORTAGE_ACTIONS[d.action_taken]) e.push('ไม่ระบุการแก้ไข');
+  if (d && d.patient_impact === 'other' && !String(d.impact_note || '').trim()) e.push('ผลต่อผู้ป่วย "อื่น ๆ" ต้องระบุ');
+  if (d && d.action_taken === 'other' && !String(d.action_note || '').trim()) e.push('การแก้ไข "อื่น ๆ" ต้องระบุ');
+  ['impact_note', 'action_note', 'note'].forEach((k) => { const w = shortagePhiCheck(d && d[k]); if (w) e.push('ห้ามใส่ข้อมูลผู้ป่วย: ' + w); });
+  return e;
+};
+const reportPeriodKey = (y, m) => Number(y) * 100 + Number(m);
+const reportMonthsBetween = (fromKey, toKey) => { const a = Math.floor(fromKey / 100) * 12 + (fromKey % 100), b = Math.floor(toKey / 100) * 12 + (toKey % 100); return Math.max(1, b - a + 1); };
+// 3.6 รายงาน: reqs = ใบ รพ.สต. · shortages = drug_shortages · counts = vmi_stock_counts · o {fromKey,toKey,hospitalId?,drugs:Map(id→{drug_name,price,pack_size,type})}
+// เดือนคงคลัง = ยอดนับจริงล่าสุด (vmi_stock_counts หรือคงเหลือจริงที่กรอกในใบ, วันที่ ≤ สิ้นช่วง) ÷ ยอดใช้ รบ.301 เฉลี่ยต่อเดือน — ไม่มียอดนับ = ไม่คำนวณ
+const controlReport = (reqs, shortages, counts, o) => {
+  o = o || {}; const drugs = o.drugs || new Map();
+  const toYmdEnd = String(Math.floor(o.toKey / 100)) + '-' + String(o.toKey % 100).padStart(2, '0') + '-31';
+  const fromYmd = String(Math.floor(o.fromKey / 100)) + '-' + String(o.fromKey % 100).padStart(2, '0') + '-01';
+  const months = reportMonthsBetween(o.fromKey, o.toKey);
+  const okHosp = (h) => !o.hospitalId || String(h) === String(o.hospitalId);
+  const valid = (reqs || []).filter((r) => r && !String(r.id || '').startsWith('HIST-') && !['Cancelled', 'Draft', 'Rejected'].includes(String(r.status || '')) && okHosp(r.hospitalId));
+  const inRange = valid.filter((r) => { const k = reportPeriodKey(r.year, r.month); return k >= o.fromKey && k <= o.toKey; });
+  const H = new Map(), D = new Map(), HD = new Map();
+  const meta = (id, it) => { const m = drugs.get(String(id)) || {}; return { name: String(m.drug_name || (it && it.name) || id), pack: safePackSize(m.pack_size != null ? m.pack_size : (it && it.packSize)), price: toNonNegativeNumber(m.price != null ? m.price : (it && it.price)) }; };
+  const hRow = (h) => { if (!H.has(h)) H.set(h, { hospitalId: h, reqs: 0, dispVal: 0, useVal: 0, overN: 0, overVal: 0, overByReason: {}, shortN: 0, shortDays: 0, countedVal: 0, countedUseVal: 0, countedDrugs: 0, noCountDrugs: 0 }); return H.get(h); };
+  const dRow = (d, it) => { if (!D.has(d)) { const m = meta(d, it); D.set(d, { drugId: d, name: m.name, pack: m.pack, price: m.price, dispQty: 0, useQty: 0, overN: 0, overQty: 0, overByReason: {}, shortN: 0, shortDays: 0, countedQty: 0, countedUseQty: 0, countedHosps: 0, noCountHosps: 0 }); } return D.get(d); };
+  inRange.forEach((r) => {
+    const h = String(r.hospitalId); const hr = hRow(h); hr.reqs++;
+    (r.items || []).filter((it) => it && String(it.type) !== '6').forEach((it) => {
+      const d = String(it.drugId); const m = meta(d, it); const dr = dRow(d, it);
+      const disp = toNonNegativeNumber(it.dispenseQty) + toNonNegativeNumber(it.emergencyQty); const use = getRb301UsageQty(it);
+      const over = toNonNegativeNumber(it.requestMore); const reason = String(it.over_reason || 'none');
+      hr.dispVal += disp / m.pack * m.price; hr.useVal += use / m.pack * m.price;
+      dr.dispQty += disp; dr.useQty += use;
+      if (over > 0) { hr.overN++; hr.overVal += over / m.pack * m.price; hr.overByReason[reason] = (hr.overByReason[reason] || 0) + 1; dr.overN++; dr.overQty += over; dr.overByReason[reason] = (dr.overByReason[reason] || 0) + 1; }
+      const k = h + '|' + d; HD.set(k, (HD.get(k) || 0) + use);
+    });
+  });
+  (shortages || []).filter((s) => s && s.status !== 'Cancelled' && okHosp(s.hospitalId) && String(s.start_ymd || '') >= fromYmd && String(s.start_ymd || '') <= toYmdEnd).forEach((s) => {
+    const hr = hRow(String(s.hospitalId)); const dr = dRow(String(s.drugId), { name: s.drug_name });
+    const days = toNonNegativeNumber(s.days_short); hr.shortN++; hr.shortDays += days; dr.shortN++; dr.shortDays += days;
+  });
+  // ยอดนับจริงล่าสุดต่อ (รพ.สต., ยา)
+  const latest = new Map(); const put = (h, d, ymd, qty) => { if (!ymd || ymd > toYmdEnd || !okHosp(h)) return; const k = String(h) + '|' + String(d); const cur = latest.get(k); if (!cur || ymd >= cur.ymd) latest.set(k, { ymd, qty: toNonNegativeNumber(qty) }); };
+  (counts || []).forEach((c) => (c.items || []).forEach((it) => { if (it && it.counted !== null && it.counted !== undefined && it.counted !== '') put(c.hospital_id, it.drug_id, String(c.count_date || '').slice(0, 10), it.counted); }));
+  const ymdOfTs = (v) => { const ms = tsToMillis(v); return ms ? toYmd(new Date(ms)) : ''; };
+  valid.forEach((r) => (r.items || []).forEach((it) => { if (it && it.actualStockTouched) put(r.hospitalId, it.drugId, String(it.actualStockCountedYmd || r.stock_count_ymd || ymdOfTs(r.submitted_at || r.created_at)).slice(0, 10), it.actualStock); }));
+  HD.forEach((useSum, k) => {
+    if (!(useSum > 0)) return;
+    const [h, d] = k.split('|'); const hr = hRow(h); const dr = D.get(d); const m = dr ? { pack: dr.pack, price: dr.price } : meta(d); const avg = useSum / months; const c = latest.get(k);
+    if (c) { hr.countedVal += c.qty / m.pack * m.price; hr.countedUseVal += avg / m.pack * m.price; hr.countedDrugs++; if (dr) { dr.countedQty += c.qty; dr.countedUseQty += avg; dr.countedHosps++; } }
+    else { hr.noCountDrugs++; if (dr) dr.noCountHosps++; }
+  });
+  const fin = (x, num, den) => (den > 0 ? num / den : null);
+  return {
+    months,
+    byHosp: [...H.values()].map((x) => Object.assign(x, { ratio: fin(x, x.dispVal, x.useVal), mos: fin(x, x.countedVal, x.countedUseVal) })),
+    byDrug: [...D.values()].map((x) => Object.assign(x, { ratio: fin(x, x.dispQty, x.useQty), mos: fin(x, x.countedQty, x.countedUseQty) }))
+  };
 };
 const receivedQtyOf = (it) => toNonNegativeNumber(it && it.urgentQty) + toNonNegativeNumber(it && it.predispQty);
 const regularQtyOf = (it, total) => Math.max(0, Math.round((toNonNegativeNumber(total != null ? total : (it && (it.requestQty != null ? it.requestQty : it.dispenseQty))) - receivedQtyOf(it)) * 1000) / 1000);

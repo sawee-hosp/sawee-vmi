@@ -1,5 +1,5 @@
 rules_version = '2';
-// Sawee Rxfill Firestore Rules v6.34 (รับคืนยา stock_returns Submitted/ยกเลิก/ชี้แจง) · v6.28 (หัวหน้าหน่วยงาน master_depts.head_*) · v6.27 (กองMR · หน่วยสะดวกห้องยา) · v6.22 (ใบหน่วยงานพิมพ์แล้วล็อกยอด) · v6.17 (pick_slips slip จัดยา) · v6.16 (จ่ายล่วงหน้า รับแล้ว) · v6.14 (คลังห้องยาแยก lot) · v6.9 (LINE แจ้งเตือน · เบิกยาด่วน · แก้ Lot/EXP) · v6.8 (LINE link) · v6.6.4 — v6.5 + ผู้ลงนามท้ายใบ (sign_people ภายใน / sign_names รพ.สต.) แก้ได้ทุกสถานะ
+// Sawee Rxfill Firestore Rules v6.36 (บันทึกยาขาด drug_shortages) · v6.34 (รับคืนยา stock_returns Submitted/ยกเลิก/ชี้แจง) · v6.28 (หัวหน้าหน่วยงาน master_depts.head_*) · v6.27 (กองMR · หน่วยสะดวกห้องยา) · v6.22 (ใบหน่วยงานพิมพ์แล้วล็อกยอด) · v6.17 (pick_slips slip จัดยา) · v6.16 (จ่ายล่วงหน้า รับแล้ว) · v6.14 (คลังห้องยาแยก lot) · v6.9 (LINE แจ้งเตือน · เบิกยาด่วน · แก้ Lot/EXP) · v6.8 (LINE link) · v6.6.4 — v6.5 + ผู้ลงนามท้ายใบ (sign_people ภายใน / sign_names รพ.สต.) แก้ได้ทุกสถานะ
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -272,6 +272,29 @@ service cloud.firestore {
                         && request.resource.data.reason is string);
 
       allow update, delete: if isAdmin();
+    }
+
+    // v6.36 บันทึกยาขาด: รพ.สต. สร้าง/แก้/ยกเลิกของตัวเอง · แอดมินทั้งหมด · ฟิลด์จำกัด (ห้ามเก็บข้อมูลผู้ป่วย)
+    function shortageKeysOk() {
+      return request.resource.data.keys().hasOnly(['hospitalId', 'hospital_name', 'drugId', 'drug_name', 'start_ymd', 'days_short',
+        'patient_impact', 'impact_note', 'action_taken', 'action_note', 'note', 'status',
+        'created_by_uid', 'created_by_name', 'created_at', 'updated_at', 'updated_by_uid', 'updated_by_name',
+        'cancelled_at', 'cancelled_by_name']);
+    }
+    match /drug_shortages/{docId} {
+      allow read: if isAdmin() || ownsHospital(resource.data.hospitalId);
+      allow create: if shortageKeysOk()
+                    && (isAdmin()
+                        || (ownsHospital(request.resource.data.hospitalId)
+                            && request.resource.data.created_by_uid == request.auth.uid
+                            && request.resource.data.status == 'Active'));
+      allow update: if shortageKeysOk()
+                    && (isAdmin()
+                        || (ownsHospital(resource.data.hospitalId)
+                            && resource.data.status == 'Active'
+                            && request.resource.data.hospitalId == resource.data.hospitalId
+                            && request.resource.data.created_by_uid == resource.data.created_by_uid));
+      allow delete: if isAdmin();
     }
 
     match /stock_returns/{docId} {

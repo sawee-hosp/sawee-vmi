@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.35.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.36.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -12,7 +12,7 @@
   - `internal.html` หน่วยงานใน รพ. + ห้องยา (PharmacyReqView: ดึงยอดใช้ HOSxP, ประมาณการ, พิมพ์ใบเบิก, Draft "รอส่ง")
   - `shared.js` JS ล้วน (ไม่มี JSX) — utils, calcPharmacySuggestion, buildInternalReqFormHtml (ใบพิมพ์), Firestore read-saver (IndexedDB cache + delta sync, tombstones, app_meta epoch, write hooks)
   - HTML ใช้ React 18 + Babel in-page (`<script type="text/babel">`)
-- `firebase/` — firestore.rules (v6.34), firestore.indexes.json
+- `firebase/` — firestore.rules (v6.36), firestore.indexes.json
 - `api/line-webhook.js` — Vercel function (Node, ไม่มี dependency) env: LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN, LINE_BOT_ID, FIREBASE_SERVICE_ACCOUNT, LINE_MONTHLY_LIMIT
 - `bridge/SaweeRefill/` — PHP Bridge/CLI (มีเฉพาะไฟล์ที่เคยแก้) ติดตั้งจริงที่ `C:\SaweeRefill\` (public/ cli/ tools/ private/ logs/ cache/)
   - `C:\xampp\htdocs\SaweeRefill\invs_api.php` เป็นไฟล์จิ๋ว `require 'C:\\SaweeRefill\\public\\invs_api.php';`
@@ -342,4 +342,13 @@
 - 3.3 `rb301AnomalyFlags` (shared.js) ตอนส่ง: ยอดใช้ 0 ทั้งใบ หรือ > 3 เท่า / < 1/3 ของค่ากลาง 6 รอบก่อน (`rb301HistoryReqs`, ต้อง ≥3 รอบ, ค่ากลาง ≥ 1 แพ็ก) → `Rb301AnomalyModal` (`#rb-anom-modal`) ยืนยัน + เหตุผล → ส่งได้ (ไม่ล็อก) · ใบเก็บ `rb301_anomaly` {all_zero, items, reason, signature} + `rb301_review:'pending'` (คง approved ถ้า signature เดิม) · หน้าตรวจไฟล์ รบ.301 แสดง "ยอดใช้ผิดปกติ · เหตุผล"
 - 3.4 คลังยาของฉัน: `stockSourceOfLots` → `StockSourceBadge` ✔ นับจริง (วันที่) / ≈ สมมติ = Target / ตามระบบ (ยังไม่นับ) บนการ์ด ตาราง รายละเอียด + แถบสรุป `#stock-source-legend` · ตัวกรองตาราง "ยังไม่นับจริง" (`#stock-filter-uncounted`)
 - ไม่แก้ข้อมูลย้อนหลัง · ไม่แก้ rules/Bridge · tests/v635.js
+
+## v6.36 เฟส 3ข บันทึกยาขาด · รายงานควบคุมการเบิก
+- 3.5 เมนู "บันทึกยาขาด" (`ShortageLogView`, รพ.สต. + แอดมิน) collection `drug_shortages` {hospitalId, hospital_name, drugId, drug_name, start_ymd, days_short, patient_impact (`SHORTAGE_IMPACTS`), impact_note, action_taken (`SHORTAGE_ACTIONS`), action_note, note, status Active|Cancelled, created_by_*, updated_by_*, cancelled_*}
+  - **ไม่มีช่องชื่อ/HN/เลขบัตร** · `shortagePhiCheck` บล็อกข้อความที่มีตัวเลข 13 หลัก, ตัวเลข ≥6 หลัก, HN/AN/CID, คำนำหน้าชื่อ · `shortageErrors` · ยกเลิก = status Cancelled (ไม่ลบ) · audit DRUG_SHORTAGE_CREATE/UPDATE/CANCEL
+  - rules v6.36: `shortageKeysOk` (hasOnly ฟิลด์ข้างบน) · รพ.สต. สร้าง (Active, created_by_uid ตัวเอง) / แก้ของตัวเองขณะ Active · ลบ = แอดมิน
+- 3.6 เมนูแอดมิน "รายงานควบคุมการเบิก" (`ControlReportView`, อ่านอย่างเดียว) · shared.js `controlReport(reqs, shortages, counts, {fromKey,toKey,hospitalId,drugs})` แท็บราย รพ.สต. / รายยา + CSV
+  - เบิก = dispenseQty + emergencyQty · ใช้จริง = `getRb301UsageQty` · เบิก/ใช้ >1.5 หรือ <0.5 สีแดง · ขอเพิ่มแยกตาม `over_reason` (ใบเก่า = ไม่ระบุ) · ยาขาด ครั้ง/วัน (ไม่นับ Cancelled)
+  - เดือนคงคลัง = ยอดนับจริงล่าสุด ≤ สิ้นช่วง (`vmi_stock_counts` items.counted หรือคงเหลือจริงที่กรอกในใบ `actualStockTouched`) ÷ ยอดใช้เฉลี่ยต่อเดือน — ไม่มียอดนับ = "ไม่มียอดนับ" (ไม่ใช้ยอดสมมติ/ระบบ)
+- tests/v636.js
 

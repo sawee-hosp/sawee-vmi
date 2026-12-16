@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.32.0 · Bridge v2.17.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.33.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -311,3 +311,13 @@
 - แถวหัวหมวด (`.items .grp td`) ตัวใหญ่ 12.5px พื้นเทา #e6e6e6 พิมพ์ออก
 - ลำดับหมวด: `config/type_order` {order:[type_id]} · แอดมินจัดที่ จัดการฐานข้อมูล → หมวดหมู่ยา (`TypeOrderBox` `#type-order-box`) · shared.js `compareTypeKeys`/`loadTypeOrder` ใช้ใน `buildInternalReqFormHtml` (ใบห้องยา+หน่วยงาน) · หมวดที่ไม่อยู่ในลำดับต่อท้ายตามเลข
 - หน้าตรวจก่อนส่ง INVS ใบ รพ.สต. (ViewReqView modal): รายการเรียงแบบใบเบิก (หมวด → ตำแหน่ง ตามตารางในหน้า, `sortPreflightLikeForm`) แทนลำดับชื่อจาก Bridge · รายการส่ง INVS เพิ่มต่อท้าย · tests/v612.js
+
+## v6.33 เฟส 1 ความถูกต้องของเครดิต · นอกช่วงเวลา = ใบ ฉ
+- คืนยา (ReturnDrugView): อ่าน current_excess ใน transaction → `returnCreditChange(credit, lotSum, qty)` (shared.js) เครดิต = เครดิตเดิม − คืน (ไม่มีเครดิต = ใช้ผลรวม lot เป็นฐาน · ไม่ต่ำกว่า 0 + เก็บ `credit_shortfall`) · event STOCK_RETURN เก็บ credit_before/after/delta/missing/shortfall/lot_mismatch · audit `credit_changes`
+- R-07: `handleApprove` บวก `loadReturnCreditAdjust` (credit_delta ของ STOCK_RETURN หลังสร้างใบ) เข้าเครดิตใหม่ → item `returnCreditAdj`, ใบ `credit_return_adjust`
+- ใบ ฉ นับเข้ายอดระบบ: item `emergencyInStock: true` (ใบใหม่) → systemStock = prevExcess + emergencyQty − usage (`emergencyStockQty`) ใน recalcVmiItem/lockRequisitionItem/makeAdjustedItem/handleApprove · ใบเก่าไม่มี flag = คิดแบบเดิม · ถือว่ายอดตรวจนับจริงรวมยาใบ ฉ แล้ว
+- Bridge `cli/sync_virtual_stock.php` 1.3.0: target + returnCreditAdj − emergencyQty (เมื่อมี flag) แล้วให้ใบ ฉ เข้าล็อตผ่าน receipt INVS
+- dry run `docs/research/dryrun_v633_emergency_credit.js` (console แอดมิน อ่านอย่างเดียว) รายการเครดิตที่อาจต่ำเพราะใบ ฉ ก่อน v6.33
+- รพ.สต. นอกวันที่ 20–31: ไม่มีปุ่ม "เข้าสู่โหมดฉุกเฉิน" แล้ว → ปุ่ม `#out-period-emergency` ไปหน้าใบ ฉ (แอดมินไม่ถูกจำกัด, แก้ใบเดิมได้ตามเดิม)
+- แอดมิน ViewReqView `#req-convert-em` "แปลงเป็นใบ ฉ" (Draft/Pending/Rejected/ApprovalFailed ที่ยังไม่ส่ง INVS): transaction สร้าง rpst_emergency Approved (ผู้เบิก/วันที่ตามใบเดิม, `converted_from_req_id`) + ลบใบเดิม + ปลด merged_req_id ของใบ ฉ ที่รวมไว้ · audit REQUISITION_CONVERT_EMERGENCY · เตือนถ้าตัดยอดใช้ รบ.301 ไปแล้ว
+- tests/v633.js

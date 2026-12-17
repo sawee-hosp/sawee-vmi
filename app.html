@@ -2826,7 +2826,9 @@ const ReturnDrugView = ({ ctx }) => {
       const status = doc?.status || '';
       const started = status === 'InProgress' || status === 'Applying';
       const completed = status === 'Completed';
-      const canEdit = started && (isAdmin || status === 'InProgress' || status === 'Applying');
+      const [adminEdit, setAdminEdit] = useState(false); // v6.40 เฟส B: แอดมินแก้ผลนับหลังยืนยันแล้ว (ไม่ต้องเปิดกลับทั้งใบ)
+      const fixing = completed && isAdmin && adminEdit;
+      const canEdit = (started && (isAdmin || status === 'InProgress' || status === 'Applying')) || fixing;
 
       const saveDrug = async (id) => {
         const e = entriesRef.current[id];
@@ -2964,6 +2966,95 @@ const ReturnDrugView = ({ ctx }) => {
         ctx.setConfirmDialog({ title: 'ยืนยันนับเสร็จ?', message: `นับแล้ว ${progress.counted} รายการ · ไม่มียา ${progress.none} รายการ · มูลค่าประมาณ ${value.toLocaleString('th-TH', { maximumFractionDigits: 0 })} บาท · วันที่นับ ${formatThaiDate(countYmd)}\nระบบจะปิดล็อตเดิมในคลังยาของฉัน แล้วใช้ยอดที่นับเป็นยอดตั้งต้น (เครดิต) ของทุกรายการ`,
           icon: 'fa-clipboard-check', iconColor: 'text-emerald-600', confirmBtnClass: 'bg-emerald-600 hover:bg-emerald-700', confirmText: 'ยืนยันนับเสร็จ', onConfirm: applyCount });
       };
+      // v6.40 เฟส B: แอดมินแก้ผลนับหลังยืนยัน — เทียบกับล็อต INITIAL_COUNT ของ count_id นี้ แล้วปรับเฉพาะส่วนต่าง
+      // ล็อต: initial_qty = ยอดใหม่, remaining = remaining เดิม + (ใหม่ − initial เดิม) ไม่ต่ำกว่า 0 · เครดิต += ส่วนต่างรวมของยา · ใบเบิกที่บันทึกยอดนับไปแล้วไม่ถูกแก้ตาม
+      const adminSaveFix = async () => {
+        if (applying) return;
+        setApplying(true);
+        try {
+          await flushSaves();
+          const fresh = (await ref.get()).data() || {};
+          if (fresh.status !== 'Completed') throw new Error('สถานะการนับเปลี่ยนไปแล้ว กรุณาโหลดใหม่');
+          const cid = safeText(fresh.count_id); const items = fresh.items || {}; const ymd = safeText(fresh.count_ymd);
+          const pr = initialCountProgress({ items }, drugIds);
+          if (pr.incomplete > 0) throw new Error(`มีรายการกรอกไม่ครบ ${pr.incomplete} รายการ`);
+          const [lotSnap, exSnap] = await Promise.all([db.collection('vmi_virtual_lots').where('hospital_id', '==', String(hospId)).get(), db.collection('current_excess').where('hospital_id', '==', String(hospId)).get()]);
+          const exMap = new Map(exSnap.docs.map(d => [d.id, toNonNegativeNumber(d.data().excess_balance)]));
+          const initBy = new Map();
+          lotSnap.docs.forEach(d => { const l = d.data(); if (l.source_type !== 'INITIAL_COUNT' || safeText(l.count_id) !== cid) return;
+            const m = /__(\d+)$/.exec(d.id); const k = String(l.drug_id); if (!initBy.has(k)) initBy.set(k, new Map()); initBy.get(k).set(m ? Number(m[1]) : 0, { id: d.id, ...l }); });
+          const who = { manual_adjusted_by_uid: ctx.currentUser.uid, manual_adjusted_by_name: safeText(ctx.currentUser.name) };
+          const groups = []; const changes = [];
+          const ids = [...new Set([...drugIds, ...initBy.keys()])];
+          ids.forEach(drugId => {
+            const e = items[drugId]; const st = initialCountDrugState(e);
+            if (st === 'todo' && !initBy.has(drugId)) return;
+            const newLots = st === 'counted' ? (e.lots || []).filter(initialCountLotOk) : [];
+            const olds = initBy.get(drugId) || new Map();
+            const n = Math.max(newLots.length, olds.size ? Math.max(...olds.keys()) + 1 : 0);
+            let oldTotal = 0, newTotal = 0, changed = false;
+            const drug = ctx.findDrug(drugId) || {}; const pack = safePackSize(drug.pack_size);
+            for (let i = 0; i < n; i++) {
+              const nw = newLots[i]; const od = olds.get(i);
+              const nq = nw ? Number(nw.qty) : 0; const oq = od ? toNonNegativeNumber(od.initial_qty) : 0;
+              oldTotal += oq; newTotal += nq;
+              if (od) {
+                const same = nw && safeText(nw.lot_no) === safeText(od.lot_no) && safeText(nw.expiry) === safeText(od.expiry) && nq === oq;
+                if (same || (!nw && oq === 0 && toNonNegativeNumber(od.remaining_qty) === 0)) continue;
+                changed = true;
+                const rem = toNonNegativeNumber(od.remaining_qty); const newRem = Math.max(0, rem + (nq - oq));
+                groups.push([
+                  b => b.update(db.collection('vmi_virtual_lots').doc(od.id), { lot_no: nw ? safeText(nw.lot_no) : safeText(od.lot_no), expiry: nw ? safeText(nw.expiry) : safeText(od.expiry), initial_qty: nq, remaining_qty: newRem, active: newRem > 0,
+                    manual_adjusted_at: ts(), ...who, manual_adjust_reason: 'แอดมินแก้ผลนับยาตั้งต้น', updated_at: ts() }),
+                  b => b.set(db.collection('vmi_stock_events').doc(`${cid}__FIX${Date.now()}__${od.id}`.slice(0, 240)), { hospital_id: String(hospId), drug_id: String(drugId), lot_doc_id: od.id, lot_no: nw ? safeText(nw.lot_no) : safeText(od.lot_no), expiry: nw ? safeText(nw.expiry) : safeText(od.expiry),
+                    event_type: 'MANUAL_ADJUST', qty_delta: newRem - rem, before_qty: rem, after_qty: newRem, reason: `แอดมินแก้ผลนับยาตั้งต้น ${oq} → ${nq}`, actor_uid: ctx.currentUser.uid, actor_name: safeText(ctx.currentUser.name),
+                    source: 'INITIAL_COUNT_FIX', count_id: cid, created_at: ts(), schema_version: APP_SCHEMA_VERSION })
+                ]);
+              } else if (nw) {
+                changed = true;
+                const lotId = `${hospId}__INIT__${cid}__${drugId}__${i}`.replace(/[\/\s]/g, '_').slice(0, 240);
+                groups.push([
+                  b => b.set(db.collection('vmi_virtual_lots').doc(lotId), { hospital_id: String(hospId), drug_id: String(drugId), lot_no: safeText(nw.lot_no), expiry: safeText(nw.expiry), remaining_qty: nq, initial_qty: nq, active: true,
+                    pack_ratio: pack, source_type: 'INITIAL_COUNT', count_id: cid, count_ymd: ymd, source_at: ts(), created_at: ts(), manual_adjusted_at: ts(), ...who, manual_adjust_reason: 'แอดมินแก้ผลนับยาตั้งต้น (เพิ่ม Lot)', updated_at: ts(), schema_version: APP_SCHEMA_VERSION }),
+                  b => b.set(db.collection('vmi_stock_events').doc(`${cid}__FIX${Date.now()}__${lotId}`.slice(0, 240)), { hospital_id: String(hospId), drug_id: String(drugId), lot_doc_id: lotId, lot_no: safeText(nw.lot_no), expiry: safeText(nw.expiry),
+                    event_type: 'MANUAL_ADJUST', qty_delta: nq, before_qty: 0, after_qty: nq, reason: 'แอดมินแก้ผลนับยาตั้งต้น (เพิ่ม Lot)', actor_uid: ctx.currentUser.uid, actor_name: safeText(ctx.currentUser.name),
+                    source: 'INITIAL_COUNT_FIX', count_id: cid, created_at: ts(), schema_version: APP_SCHEMA_VERSION })
+                ]);
+              }
+            }
+            const delta = newTotal - oldTotal;
+            if (delta !== 0) {
+              const exId = `${hospId}_${drugId}`;
+              const nb = Math.max(0, (exMap.get(exId) || 0) + delta);
+              groups.push([exMap.has(exId)
+                ? (b => b.update(db.collection('current_excess').doc(exId), { excess_balance: nb, last_updated: ts() }))
+                : (b => b.set(db.collection('current_excess').doc(exId), { hospital_id: String(hospId), drug_id: String(drugId), excess_balance: nb, last_updated: ts() }))]);
+            }
+            if (changed || delta !== 0) changes.push({ drug_id: String(drugId), name: safeText(drug.drug_name), before: oldTotal, after: newTotal });
+          });
+          if (!changes.length) { ctx.showToast('ไม่มีรายการที่เปลี่ยนจากผลนับเดิม'); setAdminEdit(false); return; }
+          let batch = db.batch(), k = 0;
+          for (const g of groups) { if (k + g.length > 450) { await batch.commit(); batch = db.batch(); k = 0; } g.forEach(f => f(batch)); k += g.length; }
+          if (k) await batch.commit();
+          // ปรับผลนับใน vmi_stock_counts (INITIAL) ให้ตรง
+          const countRef = db.collection('vmi_stock_counts').doc(`${hospId}-INIT-${cid}`);
+          const cs = await countRef.get();
+          if (cs.exists) {
+            const byId = new Map((cs.data().items || []).map(x => [String(x.drug_id), x]));
+            changes.forEach(c => { const e = items[c.drug_id]; const st = initialCountDrugState(e); const drug = ctx.findDrug(c.drug_id) || {}; const okLots = st === 'counted' ? (e.lots || []).filter(initialCountLotOk) : [];
+              byId.set(c.drug_id, { ...(byId.get(c.drug_id) || { drug_id: c.drug_id, name: safeText(drug.drug_name), pack_size: safePackSize(drug.pack_size), price: toNonNegativeNumber(drug.price), type: String(drug.type || '1'), system_qty: 0, diff: 0 }),
+                counted: c.after, none: st === 'none', lot_count: okLots.length, lots: okLots.map(l => ({ lot_no: safeText(l.lot_no), expiry: safeText(l.expiry), qty: Number(l.qty) })), fixed_by_admin: true }); });
+            const its = [...byId.values()];
+            await countRef.update({ items: its, item_count: its.length, none_count: its.filter(x => x.none).length,
+              total_value: its.reduce((s2, x) => s2 + (toNonNegativeNumber(x.counted) / safePackSize(x.pack_size)) * toNonNegativeNumber(x.price), 0), updated_at: ts() });
+          }
+          await ref.update({ admin_fixed_at: ts(), admin_fixed_by_name: safeText(ctx.currentUser.name), updated_at: ts() });
+          await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_ADMIN_FIX', 'vmi_initial_counts', String(hospId), { hospital_id: String(hospId), count_id: cid, changes: changes.slice(0, 200) })).catch(() => {});
+          ctx.showToast(`บันทึกการแก้ไขผลนับแล้ว ${changes.length} รายการ (ปรับ Lot + เครดิต)`);
+          setAdminEdit(false); await load(); onApplied && onApplied();
+        } catch (e) { ctx.showToast('บันทึกการแก้ไขไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+        finally { setApplying(false); }
+      };
       // แอดมิน: เปิดกลับให้แก้ (count_id ใหม่ — ยืนยันใหม่จะปิดล็อตตั้งต้นเดิมแล้วสร้างใหม่) · ยกเว้น
       const reopen = () => ctx.setConfirmDialog({ title: 'เปิดผลนับกลับมาแก้?', message: 'รายการที่นับไว้ยังอยู่ แก้แล้วกด "ยืนยันนับเสร็จ" อีกครั้ง ระบบจะแทนล็อตตั้งต้นเดิมด้วยผลใหม่', icon: 'fa-rotate-left', iconColor: 'text-amber-600', confirmBtnClass: 'bg-amber-600 hover:bg-amber-700', confirmText: 'เปิดกลับ',
         onConfirm: async () => { try { await ref.update({ status: 'InProgress', count_id: 'INIT' + Date.now(), reopened_at: ts(), reopened_by_name: safeText(ctx.currentUser.name), updated_at: ts() });
@@ -3002,10 +3093,15 @@ const ReturnDrugView = ({ ctx }) => {
             <div id="init-count-done" className="rounded-2xl border-2 border-emerald-300 bg-emerald-50 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
               <div className="text-emerald-900"><div className="text-lg font-black"><i className="fa-solid fa-circle-check mr-2"></i>นับยาตั้งต้นเสร็จแล้ว — วันที่นับ {formatThaiDate(doc.count_ymd)}</div>
                 <div className="text-sm">{doc.summary ? `${doc.summary.drugs} รายการ · ${doc.summary.lots} Lot · ไม่มียา ${doc.summary.none} รายการ · มูลค่า ≈ ${toNonNegativeNumber(doc.summary.value).toLocaleString('th-TH', { maximumFractionDigits: 0 })} บาท` : ''} · โดย {safeText(doc.completed_by_name)}</div></div>
-              {isAdmin && <button id="init-count-reopen" onClick={reopen} className="px-4 py-2 rounded-xl bg-amber-500 text-white font-bold"><i className="fa-solid fa-rotate-left mr-1"></i>เปิดกลับให้แก้</button>}
+              {isAdmin && <div className="flex flex-wrap gap-2">
+                {!adminEdit && <button id="init-count-admin-edit" onClick={() => { setAdminEdit(true); setFilter('all'); }} className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold"><i className="fa-solid fa-pen mr-1"></i>แก้ผลนับรายยา (แอดมิน)</button>}
+                {adminEdit && <button id="init-count-admin-save" onClick={adminSaveFix} disabled={applying} className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold disabled:opacity-40">{applying ? 'กำลังบันทึก...' : <><i className="fa-solid fa-floppy-disk mr-1"></i>บันทึกการแก้ไขเข้าคลัง</>}</button>}
+                {adminEdit && <button onClick={() => { setAdminEdit(false); load(); }} className="px-4 py-2 rounded-xl bg-slate-200 text-slate-700 font-bold">ยกเลิกแก้</button>}
+                <button id="init-count-reopen" onClick={reopen} className="px-4 py-2 rounded-xl bg-amber-500 text-white font-bold"><i className="fa-solid fa-rotate-left mr-1"></i>เปิดกลับให้แก้</button></div>}
             </div>
           )}
-          {started && (<>
+          {fixing && <div id="init-count-fix-note" className="rounded-xl bg-indigo-50 border border-indigo-200 p-3 text-sm text-indigo-900">โหมดแก้ผลนับ (แอดมิน): แก้ Lot / EXP / จำนวน แล้วกด <b>บันทึกการแก้ไขเข้าคลัง</b> — ระบบปรับล็อตตั้งต้นและเครดิตเฉพาะส่วนต่าง · ใบเบิกที่บันทึกยอดนับไปแล้วไม่ถูกแก้ตาม (แก้ในหน้าดูใบ)</div>}
+          {(started || fixing) && (<>
             <div className="sticky top-0 z-20 rounded-2xl border border-slate-200 bg-white/95 backdrop-blur p-3 shadow-sm space-y-2">
               <div className="flex flex-wrap items-center gap-3">
                 <div className="flex-1 min-w-[220px]">
@@ -3014,8 +3110,8 @@ const ReturnDrugView = ({ ctx }) => {
                   <div className="text-[11px] text-slate-500 mt-1">นับแล้ว {progress.counted} · ไม่มียา {progress.none} · <b className="text-orange-600">กรอกไม่ครบ {progress.incomplete}</b> · <b className="text-slate-700">ยังไม่นับ {progress.todo}</b></div>
                 </div>
                 <label className="text-xs font-bold text-slate-600">วันที่นับ<input id="init-count-ymd" type="date" value={countYmd} onChange={e => setCountYmd(e.target.value)} disabled={!canEdit} className="ml-2 border rounded-lg px-2 py-1 text-sm" /></label>
-                <button id="init-count-apply" onClick={confirmApply} disabled={!progress.complete || applying || !countYmd} className="px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black disabled:opacity-40 disabled:cursor-not-allowed">
-                  {applying ? <><i className="fa-solid fa-spinner fa-spin mr-1"></i>กำลังบันทึก...</> : <><i className="fa-solid fa-clipboard-check mr-1"></i>ยืนยันนับเสร็จ</>}</button>
+                {!fixing && <button id="init-count-apply" onClick={confirmApply} disabled={!progress.complete || applying || !countYmd} className="px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black disabled:opacity-40 disabled:cursor-not-allowed">
+                  {applying ? <><i className="fa-solid fa-spinner fa-spin mr-1"></i>กำลังบันทึก...</> : <><i className="fa-solid fa-clipboard-check mr-1"></i>ยืนยันนับเสร็จ</>}</button>}
               </div>
               {!progress.complete && <div className="text-[11px] text-slate-500">ปุ่ม "ยืนยันนับเสร็จ" จะกดได้เมื่อทุกรายการเป็น <b className="text-emerald-700">นับแล้ว</b> หรือ <b>ไม่มียา</b> (ยาที่หมด/ไม่มี ให้กดปุ่ม "ไม่มียานี้")</div>}
               {status === 'Applying' && <div className="text-xs font-bold text-red-600">การบันทึกผลนับครั้งก่อนยังไม่เสร็จ — กด "ยืนยันนับเสร็จ" อีกครั้ง (ระบบไม่บันทึกซ้ำ)</div>}
@@ -5233,7 +5329,7 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
                           <td className="text-center">{displayUnit}</td>
                           <td className="text-center"><div className="font-bold">{item.packSize}</div>{packChange && <div className="no-print text-[8px] font-bold text-blue-700 whitespace-nowrap">เดิม {packChange.packSize} → {packChange.current}</div>}</td>
                           <td className="text-center">{formatQty(item.usage,item.packSize)}{toNonNegativeNumber(item.ncdsOutreachQty) > 0 && <div className="text-[9px] font-bold text-emerald-700 leading-tight whitespace-nowrap" title={`ผู้ป่วยนัดออกหน่วย ${toNonNegativeNumber(item.ncdsOutreachPatients)} คน`}>+ออกหน่วย {formatQty(item.ncdsOutreachQty,item.packSize)}</div>}</td>
-                          <td className="text-center col-credit">{formatQty(Math.max(0,toSafeNumber(item.systemStock)),item.packSize)}</td>
+                          <td className="text-center col-credit">{item.actualStockFromInitial ? <span className="init-stock-cell" title={`ยอดนับตั้งต้น ${safeText(item.initialCountYmd)} (+ใบ ฉ หลังวันนับ)`}>{formatQty(toNonNegativeNumber(item.actualStock),item.packSize)}<span className="block text-[8px] font-bold text-emerald-700">ยอดนับ</span></span> : formatQty(Math.max(0,toSafeNumber(item.systemStock)),item.packSize)}</td>
                           <td className="text-center col-target">
                             <div className="flex items-center justify-center gap-1 whitespace-nowrap">
                               <span>{formatQty(item.targetVMI,item.packSize)}</span>
@@ -5263,7 +5359,7 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
                                 <button onClick={()=>handleFinalQtyCommit(item.drugId)} className="text-[9px] font-bold text-emerald-700">ตกลง</button>
                               </div>
                             ) : (
-                              <div className="flex items-center justify-center gap-1 whitespace-nowrap"><span>{formatQty(item.finalRequestedQty ?? item.dispenseQty,item.packSize)}</span>{emQtyOf(item.drugId)>0&&<span className="text-red-600 font-black" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้">+ {formatQty(emQtyOf(item.drugId),item.packSize)}</span>}<button onClick={()=>setEditingQtyDrugId(item.drugId)} className="no-print text-[9px] text-emerald-700 font-bold hover:underline"><i className="fa-solid fa-pen mr-0.5"></i>แก้ไข</button></div>
+                              <div className="flex items-center justify-center gap-1 whitespace-nowrap"><span>{formatQty(item.finalRequestedQty ?? item.dispenseQty,item.packSize)}</span>{emQtyOf(item.drugId)>0&&<span className="text-red-600 font-black em-badge" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้">+{formatQty(emQtyOf(item.drugId),item.packSize)}<span className="text-[0.8em]">[ฉ.]</span></span>}<button onClick={()=>setEditingQtyDrugId(item.drugId)} className="no-print text-[9px] text-emerald-700 font-bold hover:underline"><i className="fa-solid fa-pen mr-0.5"></i>แก้ไข</button></div>
                             )}
                             {item.maximumApplied && getMaximumQty(item)>0 && !isVaccine && !isDiscontinued && <div className="mt-0.5 text-[8px] leading-tight font-black text-amber-800">จ่ายตามยอดสูงสุด {formatQty(getMaximumQty(item),item.packSize)}</div>}
                           </td>
@@ -5277,7 +5373,7 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
                   </tbody>
                 ))}
                 <tfoot>
-                  {emergencyByDrug.size>0 && <tr><td colSpan={showCalc?14:12} className="text-left text-[10px] px-2 py-1 border border-black" id="em-note-create">ตัวเลขหลังเครื่องหมาย <b className="text-red-600">+ (สีแดง)</b> คือยอดเบิกฉุกเฉิน (ใบ ฉ) ที่รับยาไปแล้ว — ระบบรวมคิดมูลค่าและส่งตัด INVS แต่ไม่จ่ายยาให้เพิ่ม แก้ไข/ลบไม่ได้</td></tr>}
+                  {emergencyByDrug.size>0 && <tr><td colSpan={showCalc?14:12} className="text-left text-[10px] px-2 py-1 border border-black" id="em-note-create">ตัวเลข <b className="text-red-600">+n[ฉ.] (สีแดง)</b> คือยอดเบิกฉุกเฉิน (ใบ ฉ) ที่รับยาไปแล้ว — ระบบรวมคิดมูลค่าและส่งตัด INVS แต่ไม่จ่ายยาให้เพิ่ม แก้ไข/ลบไม่ได้</td></tr>}
                   <tr><td colSpan={showCalc?14:12} className="text-left text-[10px] px-2 py-1 border border-black">หมายเหตุ: ข้อมูลยา จำนวนเต็มคือจำนวนหน่วยเบิกหลัก และเลขในวงเล็บคือจำนวนที่แตกออกจากหน่วยเบิกหลักตามหน่วยที่ระบุในคอลัมน์ “หน่วย”</td></tr>
                 </tfoot>
               </table>
@@ -7019,7 +7115,7 @@ const ViewReqView = ({ ctx }) => {
                                   <td className="text-center text-slate-700">{displayUnit}</td>
                                   <td className="text-center">{it.packSize}</td>
                                   <td className="text-center">{formatQty(it.usage, it.packSize)}</td>
-                                  <td className="text-center col-credit">{formatQty(it.prevExcess - it.usage, it.packSize)}</td>
+                                  <td className="text-center col-credit">{it.actualStockFromInitial ? <span className="init-stock-cell" title={`ยอดนับตั้งต้น ${safeText(it.initialCountYmd)} (+ใบ ฉ หลังวันนับ)`}>{formatQty(toNonNegativeNumber(it.actualStock), it.packSize)}<span className="block text-[8px] font-bold text-emerald-700">ยอดนับ</span></span> : formatQty(it.prevExcess - it.usage, it.packSize)}</td>
                                   <td className="text-center col-target">
                                     <div className="flex items-center justify-center gap-1 whitespace-nowrap">
                                       <span>{formatQty(it.targetVMI, it.packSize)}</span>
@@ -7035,12 +7131,12 @@ const ViewReqView = ({ ctx }) => {
                                            <button onClick={()=>{setEditingPreviewQtyDrugId(null);setEditingQtyDraft(prev=>{const next={...prev};delete next[String(it.drugId)];return next;});}} className="text-[9px] font-bold text-slate-400">ยกเลิก</button>
                                          </div>
                                        ) : (
-                                         <div className="flex items-center justify-center gap-1 whitespace-nowrap"><span>{formatQty(it.dispenseQty,it.packSize)}</span>{toNonNegativeNumber(it.emergencyQty)>0&&<span className="text-red-600 font-black" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้"> + {formatQty(it.emergencyQty,it.packSize)}</span>}<button onClick={()=>{setEditingQtyDraft(prev=>({...prev,[String(it.drugId)]:it.dispenseQty}));setEditingPreviewQtyDrugId(it.drugId);}} className="text-[9px] text-emerald-700 font-bold hover:underline"><i className="fa-solid fa-pen mr-0.5"></i>แก้ไข</button></div>
+                                         <div className="flex items-center justify-center gap-1 whitespace-nowrap"><span>{formatQty(it.dispenseQty,it.packSize)}</span>{toNonNegativeNumber(it.emergencyQty)>0&&<span className="text-red-600 font-black em-badge" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้">+{formatQty(it.emergencyQty,it.packSize)}<span className="text-[0.8em]">[ฉ.]</span></span>}<button onClick={()=>{setEditingQtyDraft(prev=>({...prev,[String(it.drugId)]:it.dispenseQty}));setEditingPreviewQtyDrugId(it.drugId);}} className="text-[9px] text-emerald-700 font-bold hover:underline"><i className="fa-solid fa-pen mr-0.5"></i>แก้ไข</button></div>
                                        )
-                                     ) : <span>{formatQty(req.status === 'Completed' ? it.dispenseQty : lockRequisitionItem(it).dispenseQty, it.packSize)}{toNonNegativeNumber(it.emergencyQty)>0&&<span className="text-red-600 font-black" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้"> + {formatQty(it.emergencyQty,it.packSize)}</span>}</span>}
+                                     ) : <span>{formatQty(req.status === 'Completed' ? it.dispenseQty : lockRequisitionItem(it).dispenseQty, it.packSize)}{toNonNegativeNumber(it.emergencyQty)>0&&<span className="text-red-600 font-black em-badge" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้">+{formatQty(it.emergencyQty,it.packSize)}<span className="text-[0.8em]">[ฉ.]</span></span>}</span>}
                                      {it.maximumApplied && getMaximumQty(it)>0 && !isVaccine && !isDiscontinued && <div className="mt-0.5 text-[8px] leading-tight font-black text-amber-800">จ่ายตามยอดสูงสุด {formatQty(getMaximumQty(it),it.packSize)}</div>}
                                   </td>
-                                  <td className="text-center font-bold hidden print:table-cell"><div>{(isVaccine || isDisabled || isDiscontinued) ? '0' : formatQty(req.status === 'Completed' ? it.dispenseQty : lockRequisitionItem(it).dispenseQty, it.packSize)}{toNonNegativeNumber(it.emergencyQty)>0&&<span className="text-red-600 font-black" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้"> + {formatQty(it.emergencyQty,it.packSize)}</span>}</div>{it.maximumApplied && getMaximumQty(it)>0 && !isVaccine && !isDiscontinued && <div className="text-[7px] font-black text-amber-800">จ่ายตามยอดสูงสุด</div>}</td>
+                                  <td className="text-center font-bold hidden print:table-cell"><div>{(isVaccine || isDisabled || isDiscontinued) ? '0' : formatQty(req.status === 'Completed' ? it.dispenseQty : lockRequisitionItem(it).dispenseQty, it.packSize)}{toNonNegativeNumber(it.emergencyQty)>0&&<span className="text-red-600 font-black em-badge" title="ยอดเบิกฉุกเฉิน (ใบ ฉ) แก้ไข/ลบไม่ได้">+{formatQty(it.emergencyQty,it.packSize)}<span className="text-[0.8em]">[ฉ.]</span></span>}</div>{it.maximumApplied && getMaximumQty(it)>0 && !isVaccine && !isDiscontinued && <div className="text-[7px] font-black text-amber-800">จ่ายตามยอดสูงสุด</div>}</td>
                                   <td className="text-right pr-1 text-slate-500">
                                      <span className="no-print">{isVaccine ? (isAdmin ? formatUnitPrice(it.price) : 'ไม่ร่วมระบบเบิก') : (isDisabled || isDiscontinued) ? (isAdmin ? formatUnitPrice(it.price) : '-') : formatUnitPrice(it.price)}</span>
                                      <span className="hidden print:inline">{isVaccine ? 'ไม่ร่วมระบบเบิก' : (isDisabled || isDiscontinued) ? '-' : formatUnitPrice(it.price)}</span>
@@ -7065,7 +7161,7 @@ const ViewReqView = ({ ctx }) => {
                    );
                 })}
                 <tfoot>
-                   {(req.items || []).some(x => toNonNegativeNumber(x.emergencyQty) > 0) && <tr><td colSpan={canEdit ? "13" : "12"} className="text-left px-2 py-1 border border-black text-[9pt] bg-white" id="em-note-view">ตัวเลขหลังเครื่องหมาย <b className="text-red-600">+ (สีแดง)</b> คือยอดเบิกฉุกเฉิน (ใบ ฉ) ที่รับยาไปแล้ว — ระบบรวมคิดมูลค่าและส่งตัด INVS แต่ไม่จ่ายยาให้เพิ่ม แก้ไข/ลบไม่ได้</td></tr>}
+                   {(req.items || []).some(x => toNonNegativeNumber(x.emergencyQty) > 0) && <tr><td colSpan={canEdit ? "13" : "12"} className="text-left px-2 py-1 border border-black text-[9pt] bg-white" id="em-note-view">ตัวเลข <b className="text-red-600">+n[ฉ.] (สีแดง)</b> คือยอดเบิกฉุกเฉิน (ใบ ฉ) ที่รับยาไปแล้ว — ระบบรวมคิดมูลค่าและส่งตัด INVS แต่ไม่จ่ายยาให้เพิ่ม แก้ไข/ลบไม่ได้</td></tr>}
                    <tr>
                       <td colSpan={canEdit ? "13" : "12"} className="text-left px-2 py-2 border border-black text-[9pt] bg-white">
                          <span className="font-bold">หมายเหตุ:</span> ข้อมูลยา จำนวนเต็มคือจำนวนหน่วยเบิกหลัก และเลขในวงเล็บคือจำนวนที่แตกออกจากหน่วยเบิกหลักตามหน่วยที่ระบุในคอลัมน์ “หน่วย”

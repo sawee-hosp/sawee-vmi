@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.39.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.40.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -372,3 +372,9 @@
 - rules v6.39: `vmi_initial_counts` รพ.สต. สร้าง/แก้ของตัวเองขณะยังไม่ Completed แตะ exempt/reopened ไม่ได้ · `vmi_virtual_lots` รพ.สต. สร้างล็อต source_type INITIAL_COUNT ของตัวเองได้
 - Bridge `cli/sync_virtual_stock.php` 1.4.0: นับเสร็จแล้ว = ไม่ประมวลผลใบที่อนุมัติก่อน completed_at · meta ยังไม่ initialized = ตั้ง cutover = completed_at ไม่สร้าง INVS_BASELINE
 - tests/v639.js (fake-firebase: set merge = deep merge แบบ Firestore จริง)
+
+## v6.40 เฟส B ยอดนับในใบ · ป้าย ฉ. · แอดมินแก้ผลนับ
+- ป้ายใบ ฉ ในใบ รพ.สต. (สร้าง/ดู/ใบพิมพ์) เป็น `15+3[ฉ.]` (`.em-badge` สีแดง) · หมายเหตุท้ายตาราง "+n[ฉ.]"
+- ช่อง "ยอดเหลือ" ของรายการที่ใช้ยอดนับตั้งต้น (`actualStockFromInitial`) = ยอดนับ (+ใบ ฉ หลังนับ) + ป้าย "ยอดนับ" (`.init-stock-cell`)
+- แอดมินแก้ผลนับหลังยืนยัน (`#init-count-admin-edit` → `#init-count-admin-save`, ไม่ต้องเปิดกลับ): เทียบล็อต INITIAL_COUNT ของ count_id ตาม index → initial_qty = ใหม่, remaining = เดิม + ส่วนต่าง (≥0) · ลบ Lot = 0 · เพิ่ม Lot = ล็อตใหม่ · เครดิต += ส่วนต่างรวม · event INITIAL_COUNT_FIX · ปรับ vmi_stock_counts INITIAL · audit INITIAL_COUNT_ADMIN_FIX · ใบเบิกที่บันทึกยอดนับแล้วไม่แก้ตาม
+- tests/v640.js

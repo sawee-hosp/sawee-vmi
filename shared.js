@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.37.0';
+const APP_VERSION = '6.38.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1253,59 +1253,55 @@ const controlReport = (reqs, shortages, counts, o) => {
     byDrug: [...D.values()].map((x) => Object.assign(x, { ratio: fin(x, x.dispQty, x.useQty), mos: fin(x, x.countedQty, x.countedUseQty) }))
   };
 };
-// ─── v6.37 เฟส 5 จำลองสูตร Target (อ่านอย่างเดียว · ไม่แตะสูตรจริง recalcVmiItem) ───
-// ย้อนทดสอบ: ทุกเดือน t คิด Target จากยอดใช้ก่อนเดือน t (เหมือนที่ระบบเห็นตอนเบิก) แล้วเทียบยอดใช้จริงเดือน t
-// ใช้เกิน Target = ขาด · เหลือ = ค้างคลัง · สมมติรับยาครบถึง Target ทุกรอบ (ไม่ปัดแพ็ก/ไม่จำกัด Maximum)
+// ─── v6.37/6.38 เฟส 5 จำลองสูตร Target (อ่านอย่างเดียว · ไม่แตะสูตรจริง recalcVmiItem) ───
+// ย้อนทดสอบ: ณ วันตัดยอดของเดือน t คิด Target จากยอดใช้ถึงเดือน t แล้วเทียบยอดที่ต้องใช้จนของรอบหน้ามาถึง
+// v6.38 ช่องว่างวันตัดยอด → ของถึง (gapDays, g = gapDays/30): ของที่สั่งวันนี้ต้องพอใช้ 1 รอบเต็ม + ช่วงรอของรอบหน้า
+//   ต้องใช้ = ยอดเดือน t+1 + g × ยอดเดือน t+2 (gapDays 0 = แบบ v6.37 เทียบยอดเดือน t+1 อย่างเดียว)
+//   ต้องใช้ > Target = ขาด · เหลือ ณ ก่อนของรอบหน้ามาถึง = ค้างคลัง · สมมติได้รับครบถึง Target ไม่ปัดแพ็ก ไม่จำกัด Maximum
 const SIM_FORMULAS = {
   F0: 'ปัจจุบัน: เฉลี่ย + 1.645 SD (6 เดือน ตัดเดือนที่เป็น 0)',
-  F1: 'เฉลี่ย + z·SD (6 เดือน นับเดือนที่เป็น 0)',
-  F2: 'ตามรอบนัด: สูงสุดของ (เฉลี่ย 3 ด., เฉลี่ย 6 ด., ยอด 2 และ 3 เดือนก่อน) + กันชน %',
-  F3: 'พีค: ยอดสูงสุดใน 3 เดือนล่าสุด',
-  F4: 'ผสม: ยาที่ยอดเป็นรอบ → F2 · ยาอื่น → F0'
+  F1: 'F0 ปรับ z: เฉลี่ย + z·SD (6 เดือน ตัดเดือน 0)',
+  F2: 'F0 ครอบคลุมถึงของถึง: เฉลี่ย×(1+g) + z·SD×√(1+g)',
+  F3: 'แนวโน้ม + ครอบคลุม: ใช้ค่าสูงกว่าของ เฉลี่ย 6 / 3 เดือนล่าสุด แล้วคิดแบบ F2',
+  F4: '12 เดือน + ครอบคลุม: เฉลี่ย/SD 12 เดือน (ตัด 0) แล้วคิดแบบ F2'
 };
 const SIM_FORMULA_KEYS = ['F0', 'F1', 'F2', 'F3', 'F4'];
 const simShiftKey = (key, n) => { const t = Math.floor(key / 100) * 12 + (key % 100 - 1) + n; return Math.floor(t / 12) * 100 + (t % 12) + 1; };
 const simKeyStr = (key) => Math.floor(key / 100) + '-' + String(key % 100).padStart(2, '0');
-const simStats = (arr) => {
-  const a = (arr || []).map(toNonNegativeNumber); const n = a.length || 1;
-  const mean = a.reduce((s, v) => s + v, 0) / n;
-  const sd = a.length > 1 ? Math.sqrt(a.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / (a.length - 1)) : 0;
-  return { mean, sd };
-};
-// ตรวจยอดเป็นรอบ (นัด 2/3 เดือน) จาก 12 เดือนล่าสุด: autocorrelation ที่ lag 2/3 สูงกว่า lag 1 ชัดเจน และยอดขึ้นลงมาก (CV ≥ 0.35)
-const simDetectCycle = (series) => {
-  const s = (series || []).slice(-12).map(toNonNegativeNumber);
-  const out = { cyclic: false, lag: 0, ac1: 0, ac2: 0, ac3: 0, cv: 0 };
-  if (s.length < 6 || s.filter((v) => v > 0).length < 2) return out;
-  const { mean, sd } = simStats(s); if (!(mean > 0)) return out;
-  const den = s.reduce((a, v) => a + Math.pow(v - mean, 2), 0); if (!(den > 0)) return out;
-  const ac = (lag) => { let x = 0; for (let i = lag; i < s.length; i++) x += (s[i] - mean) * (s[i - lag] - mean); return x / den; };
-  out.ac1 = ac(1); out.ac2 = ac(2); out.ac3 = ac(3); out.cv = sd / mean;
-  out.lag = out.ac3 > out.ac2 ? 3 : 2; const best = Math.max(out.ac2, out.ac3);
-  out.cyclic = out.cv >= 0.35 && best >= 0.2 && best > out.ac1 + 0.15;
-  return out;
-};
-// prev = ยอดใช้รายเดือนก่อนหน้า (เก่า → ใหม่) · o {z, buffer %}
+// สถิติแบบสูตรจริง: ตัดเดือนที่เป็น 0 (calcUsageStats)
+const simNzStats = (arr) => { const s = calcUsageStats(arr); return { mean: s.activeCount ? s.mean : 0, sd: s.activeCount > 1 ? s.sd : 0 }; };
+// prev = ยอดใช้รายเดือนจนถึงเดือนตัดยอด (เก่า → ใหม่) · o {z, gapDays}
 const simTargets = (prev, o) => {
-  o = o || {}; const z = o.z != null ? Number(o.z) : 1.645; const buf = o.buffer != null ? Number(o.buffer) : 10;
+  o = o || {}; const z = o.z != null ? Number(o.z) : 1.645; const g = Math.max(0, toNonNegativeNumber(o.gapDays) / 30);
   const p = (prev || []).map(toNonNegativeNumber); const L = p.length; const last = (n) => p.slice(Math.max(0, L - n));
-  const s6 = simStats(last(6)), s3 = simStats(last(3));
-  const F0 = calcTargetVMI(last(6));
-  const F1 = Math.ceil(s6.mean + z * s6.sd - 1e-9);
-  const base = Math.max(s3.mean, s6.mean, L >= 2 ? p[L - 2] : 0, L >= 3 ? p[L - 3] : 0);
-  const F2 = Math.ceil(base * (1 + buf / 100) - 1e-9);
-  const F3 = Math.max.apply(null, [0].concat(last(3)));
-  const cyc = simDetectCycle(p);
-  return { F0, F1, F2, F3, F4: cyc.cyclic ? F2 : F0, cyclic: cyc.cyclic, cycleLag: cyc.lag };
+  const s6 = simNzStats(last(6)), s3 = simNzStats(last(3)), s12 = simNzStats(last(12));
+  const cover = (mean, sd) => Math.ceil(mean * (1 + g) + z * sd * Math.sqrt(1 + g) - 1e-9);
+  return {
+    F0: calcTargetVMI(last(6)),
+    F1: Math.ceil(s6.mean + z * s6.sd - 1e-9),
+    F2: cover(s6.mean, s6.sd),
+    F3: cover(Math.max(s6.mean, s3.mean), s6.sd),
+    F4: cover(s12.mean, s12.sd)
+  };
 };
-// hists = historical_usages [{hospital_id, drug_id, history:{'YYYY-MM':qty}}] · o {fromKey,toKey,z,buffer,hospitalId,drugs Map}
+// hists = historical_usages [{hospital_id, drug_id, history:{'YYYY-MM':qty}}]
+// o {fromKey,toKey,z,gapDays,hospitalId,drugs Map, emergencies: rpst_emergency[]}
 const simBacktest = (hists, o) => {
-  o = o || {}; const drugs = o.drugs || new Map();
+  o = o || {}; const drugs = o.drugs || new Map(); const g = Math.max(0, toNonNegativeNumber(o.gapDays) / 30);
   const keys = []; for (let k = simShiftKey(o.fromKey, -12); k <= o.toKey; k = simShiftKey(k, 1)) keys.push(k);
   const evalStart = keys.indexOf(o.fromKey);
-  const blank = () => { const r = { n: 0, demandQty: 0, demandVal: 0 }; SIM_FORMULA_KEYS.forEach((f) => { r[f] = { so: 0, unmetQty: 0, unmetVal: 0, endQty: 0, endVal: 0 }; }); return r; };
-  const add = (acc, x) => { acc.n += x.n; acc.demandQty += x.demandQty; acc.demandVal += x.demandVal; SIM_FORMULA_KEYS.forEach((f) => { ['so', 'unmetQty', 'unmetVal', 'endQty', 'endVal'].forEach((k) => { acc[f][k] += x[f][k]; }); }); };
-  const pairs = [];
+  const blank = () => { const r = { n: 0, demandQty: 0, demandVal: 0, emDocs: 0, emQty: 0 }; SIM_FORMULA_KEYS.forEach((f) => { r[f] = { so: 0, unmetQty: 0, unmetVal: 0, endQty: 0, endVal: 0 }; }); return r; };
+  const add = (acc, x) => { acc.n += x.n; acc.demandQty += x.demandQty; acc.demandVal += x.demandVal; acc.emDocs += x.emDocs; acc.emQty += x.emQty; SIM_FORMULA_KEYS.forEach((f) => { ['so', 'unmetQty', 'unmetVal', 'endQty', 'endVal'].forEach((k) => { acc[f][k] += x[f][k]; }); }); };
+  // ใบ ฉ (ไม่นับยกเลิก) ในช่วง form_date = หลักฐานยาไม่พอจริง
+  const fromYmd = simKeyStr(o.fromKey) + '-01', toYmd2 = simKeyStr(o.toKey) + '-31';
+  const em = new Map(); const emHosp = new Map();
+  (o.emergencies || []).forEach((d) => {
+    if (!d || d.status === 'Cancelled') return; const ymd = String(d.form_date || '').slice(0, 10); if (!ymd || ymd < fromYmd || ymd > toYmd2) return;
+    const h = String(d.hospitalId); if (o.hospitalId && h !== String(o.hospitalId)) return;
+    emHosp.set(h, (emHosp.get(h) || 0) + 1);
+    (d.items || []).forEach((it) => { if (!it || !it.drugId) return; const k = h + '|' + String(it.drugId); const c = em.get(k) || { docs: 0, qty: 0 }; c.docs++; c.qty += toNonNegativeNumber(it.qty); em.set(k, c); });
+  });
+  const pairs = []; const seen = new Set();
   (hists || []).forEach((h) => {
     if (!h || !h.history) return;
     if (o.hospitalId && String(h.hospital_id) !== String(o.hospitalId)) return;
@@ -1313,27 +1309,35 @@ const simBacktest = (hists, o) => {
     if (dm && String(dm.type) === '6') return;
     const pack = safePackSize(dm ? dm.pack_size : 1); const unit = toNonNegativeNumber(dm ? dm.price : 0) / pack;
     const series = keys.map((k) => toNonNegativeNumber(h.history[simKeyStr(k)]));
-    const r = Object.assign(blank(), { hospitalId: String(h.hospital_id), drugId: String(h.drug_id), name: dm ? String(dm.drug_name || h.drug_id) : String(h.drug_id), pack, unit, cyclic: false, cycleLag: 0, months: [] });
-    for (let i = Math.max(evalStart, 1); i < keys.length; i++) {
+    const r = Object.assign(blank(), { hospitalId: String(h.hospital_id), drugId: String(h.drug_id), name: dm ? String(dm.drug_name || h.drug_id) : String(h.drug_id), pack, unit, months: [] });
+    // i = เดือนแรกที่ต้องใช้ (ยอดเดือน t+1) · ต้องมีเดือน i+1 เมื่อคิดช่องว่าง
+    for (let i = Math.max(evalStart, 1); i < keys.length - (g > 0 ? 1 : 0); i++) {
       const prev = series.slice(0, i); if (!prev.slice(-6).some((v) => v > 0)) continue; // ยังไม่มีประวัติ (ยาใหม่) = ไม่ประเมิน
-      const t = simTargets(prev, o); const d = series[i];
-      r.n++; r.demandQty += d; r.demandVal += d * unit; r.cyclic = t.cyclic; r.cycleLag = t.cycleLag;
-      const m = { key: simKeyStr(keys[i]), d }; 
-      SIM_FORMULA_KEYS.forEach((f) => { const T = t[f]; m[f] = T; const x = r[f]; if (d > T) { x.so++; x.unmetQty += d - T; x.unmetVal += (d - T) * unit; } else { x.endQty += T - d; x.endVal += (T - d) * unit; } });
+      const t = simTargets(prev, o); const d = series[i] + (g > 0 ? g * series[i + 1] : 0);
+      r.n++; r.demandQty += d; r.demandVal += d * unit;
+      const m = { key: simKeyStr(keys[i]), use: series[i], d };
+      SIM_FORMULA_KEYS.forEach((f) => { const T = t[f]; m[f] = T; const x = r[f]; if (d > T + 1e-9) { x.so++; x.unmetQty += d - T; x.unmetVal += (d - T) * unit; } else { x.endQty += T - d; x.endVal += (T - d) * unit; } });
       r.months.push(m);
     }
+    const e = em.get(r.hospitalId + '|' + r.drugId); seen.add(r.hospitalId + '|' + r.drugId);
+    if (e) { r.emDocs = e.docs; r.emQty = e.qty; }
     if (r.n > 0) pairs.push(r);
   });
   const total = blank(); const H = new Map(), D = new Map();
   pairs.forEach((p) => {
     add(total, p);
-    if (!H.has(p.hospitalId)) H.set(p.hospitalId, Object.assign(blank(), { hospitalId: p.hospitalId, pairs: 0, cyclicPairs: 0 }));
-    const hr = H.get(p.hospitalId); add(hr, p); hr.pairs++; if (p.cyclic) hr.cyclicPairs++;
-    if (!D.has(p.drugId)) D.set(p.drugId, Object.assign(blank(), { drugId: p.drugId, name: p.name, pack: p.pack, pairs: 0, cyclicPairs: 0 }));
-    const dr = D.get(p.drugId); add(dr, p); dr.pairs++; if (p.cyclic) dr.cyclicPairs++;
+    if (!H.has(p.hospitalId)) H.set(p.hospitalId, Object.assign(blank(), { hospitalId: p.hospitalId, pairs: 0 }));
+    const hr = H.get(p.hospitalId); add(hr, p); hr.pairs++;
+    if (!D.has(p.drugId)) D.set(p.drugId, Object.assign(blank(), { drugId: p.drugId, name: p.name, pack: p.pack, pairs: 0 }));
+    const dr = D.get(p.drugId); add(dr, p); dr.pairs++;
   });
-  total.pairs = pairs.length; total.cyclicPairs = pairs.filter((p) => p.cyclic).length;
-  return { months: reportMonthsBetween(o.fromKey, o.toKey), pairs, total, byHosp: [...H.values()], byDrug: [...D.values()] };
+  H.forEach((hr) => { hr.emForms = emHosp.get(hr.hospitalId) || 0; });
+  total.pairs = pairs.length; total.emForms = [...emHosp.values()].reduce((a, b) => a + b, 0);
+  // ตรวจความน่าเชื่อของแบบจำลอง: คู่ที่มีใบ ฉ จริง เทียบสัดส่วนที่จำลอง (F0) ว่าเคยขาด กับคู่ที่ไม่มีใบ ฉ
+  const withEm = pairs.filter((p) => p.emDocs > 0), noEm = pairs.filter((p) => !(p.emDocs > 0));
+  const rate = (arr) => (arr.length ? arr.filter((p) => p.F0.so > 0).length / arr.length : null);
+  const check = { withEm: withEm.length, withEmSimShort: withEm.filter((p) => p.F0.so > 0).length, rateWithEm: rate(withEm), rateNoEm: rate(noEm), emNotInHistory: [...em.keys()].filter((k) => !seen.has(k)).length };
+  return { months: reportMonthsBetween(o.fromKey, o.toKey), gap: g, pairs, total, byHosp: [...H.values()], byDrug: [...D.values()], check };
 };
 // เทียบกับสูตรปัจจุบัน F0: ดีกว่า = ขาดน้อยลง และมูลค่าค้างคลังเพิ่มไม่เกิน tol %
 const simVerdict = (agg, f, tol) => {

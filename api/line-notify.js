@@ -3,6 +3,7 @@
 //   test       → ส่งข้อความทดสอบหาตัวเอง
 //   dispensed  (admin, reqId) → แจ้ง จนท.รพ.สต. ว่าห้องยาจัดยาเรียบร้อย + ลิงก์ใบสรุปการจ่าย
 //   return_received (admin, returnDocId) → v6.34 แจ้ง จนท.รพ.สต. ว่าคลังตรวจรับใบคืนยาแล้ว (ครั้งเดียวต่อใบ)
+//   rejected   (admin, reqId) → v6.41 แจ้ง จนท.รพ.สต. ว่าใบเบิกถูกส่งกลับให้แก้ (เหตุผล เช่น ไฟล์ รบ.301 ผิดรูปแบบ)
 //   unlink     (admin, uid) → ยกเลิกการผูก LINE ของผู้ใช้
 const { fsGet, fsSet, fsPatch, fsQuery, quotaStatus, pushText, lineSettings, settingsBlock, verifyUser, isAdminRole, readJson, sheetUrl, thb, SITE } = require('./_lib/core');
 
@@ -75,6 +76,30 @@ async function notifyReturnReceived(docId, admin) {
   return { sent, skipped, text };
 }
 
+async function notifyRejected(reqId, admin) {
+  const r = await fsGet('requisitions/' + reqId);
+  if (!r) throw Object.assign(new Error('ไม่พบใบเบิก'), { status: 404 });
+  if (r.status !== 'Rejected') return { sent: 0, skipped: 0, note: 'ใบไม่ได้อยู่ในสถานะส่งกลับ' };
+  const hid = String(r.hospitalId || '');
+  const hosp = (await fsGet('master_hospitals/' + hid)) || {};
+  const staff = (await fsQuery('users', [['hospital_id', 'EQUAL', hid]])).filter(u => u.line_user_id && !isAdminRole(u.role) && u.status !== 'Inactive');
+  if (!staff.length) return { sent: 0, skipped: 0, note: 'ไม่มีผู้ใช้ รพ.สต. นี้ที่ผูก LINE' };
+  const text = [
+    `↩️ ใบเบิกถูกส่งกลับให้แก้ไข`,
+    `${hosp.hospital_name || hid} · รอบบิล ${roundText(r)}`,
+    `เหตุผล: ${r.reject_reason_text || r.reject_reason || 'ไม่ระบุ'}`,
+    r.reject_note ? `หมายเหตุ: ${r.reject_note}` : '',
+    ``,
+    `แก้ไขแล้วส่งใหม่ที่ เว็บ → เบิกยา / เติมยา`,
+    `${SITE()}/app.html`
+  ].filter((x, i) => x !== '' || i === 4).join('\n');
+  const quota = await quotaStatus();
+  let sent = 0, skipped = 0;
+  for (const u of staff) { const res = await pushText(u.line_user_id, text, { audience: 'staff', type: 'rejected', uid: u.id, name: u.name, quota }); if (res.ok) sent++; else skipped++; }
+  if (sent) await fsPatch('requisitions/' + reqId, { line_rejected_notified_at: new Date().toISOString(), line_rejected_by: admin.name || admin.uid });
+  return { sent, skipped, text };
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'POST only' });
   try {
@@ -110,6 +135,11 @@ module.exports = async (req, res) => {
         if (!admin) return res.status(403).json({ ok: false, error: 'admin only' });
         if (!body.returnDocId) return res.status(400).json({ ok: false, error: 'returnDocId required' });
         return res.status(200).json({ ok: true, ...(await notifyReturnReceived(String(body.returnDocId), user)) });
+      }
+      case 'rejected': {
+        if (!admin) return res.status(403).json({ ok: false, error: 'admin only' });
+        if (!body.reqId) return res.status(400).json({ ok: false, error: 'reqId required' });
+        return res.status(200).json({ ok: true, ...(await notifyRejected(String(body.reqId), user)) });
       }
       case 'unlink': {
         if (!admin) return res.status(403).json({ ok: false, error: 'admin only' });

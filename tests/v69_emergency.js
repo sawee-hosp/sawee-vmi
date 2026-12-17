@@ -31,7 +31,7 @@ fs.writeFileSync(path.join(DIR,'seed.js'),'window.__SEED='+JSON.stringify({user:
   await p.click('text=เบิกยา / เติมยา'); await p.waitForTimeout(1500);
   const body=await p.innerText('body');
   fs.writeFileSync(path.join(DIR,'em_body.txt'),body);
-  check('red plus shown', /\+ 1 \(0\)|\+ 1\b|\+ 1,000|\+ 1 /.test(body) || body.includes('+ 1'), '');
+  check('red plus shown', body.includes('+1[ฉ.]') || body.includes('+1(0)[ฉ.]'), '');
   check('note shown', await p.isVisible('#em-note-create'));
   check('no errors', !errs.length, errs.join(' | '));
   console.log(res.join('\n')); await b.close();

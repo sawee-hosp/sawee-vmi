@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.36.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.37.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -351,4 +351,12 @@
   - เบิก = dispenseQty + emergencyQty · ใช้จริง = `getRb301UsageQty` · เบิก/ใช้ >1.5 หรือ <0.5 สีแดง · ขอเพิ่มแยกตาม `over_reason` (ใบเก่า = ไม่ระบุ) · ยาขาด ครั้ง/วัน (ไม่นับ Cancelled)
   - เดือนคงคลัง = ยอดนับจริงล่าสุด ≤ สิ้นช่วง (`vmi_stock_counts` items.counted หรือคงเหลือจริงที่กรอกในใบ `actualStockTouched`) ÷ ยอดใช้เฉลี่ยต่อเดือน — ไม่มียอดนับ = "ไม่มียอดนับ" (ไม่ใช้ยอดสมมติ/ระบบ)
 - tests/v636.js
+
+## v6.37 เฟส 5 จำลองสูตร Target (แอดมิน · อ่านอย่างเดียว · ไม่เปลี่ยนสูตรจริง `recalcVmiItem`)
+- เมนู "จำลองสูตร Target" (`TargetSimView` `#target-sim`, nav `#nav-target-sim`) อ่าน `historical_usages` + `drug_shortages` ตรงจาก Firestore ไม่เขียนอะไร
+- shared.js `simBacktest(hists, {fromKey,toKey,z,buffer,hospitalId,drugs})`: ทุกเดือนคิด Target จากยอดใช้ก่อนเดือนนั้น เทียบยอดใช้จริง → ใช้เกิน = ขาด (ครั้ง/จำนวน/มูลค่า) · เหลือ = ค้างคลัง · สมมติรับครบถึง Target ไม่ปัดแพ็ก ไม่จำกัด Maximum · ไม่รวมวัคซีน · 6 เดือนก่อนหน้าเป็น 0 = ไม่ประเมิน
+- `simTargets` (`SIM_FORMULAS`): F0 ปัจจุบัน (= calcTargetVMI 6 เดือน ตัด 0) · F1 เฉลี่ย+z·SD นับ 0 · F2 ตามรอบนัด max(เฉลี่ย 3, เฉลี่ย 6, ยอด 2/3 เดือนก่อน) × (1+กันชน %) · F3 สูงสุด 3 เดือน · F4 ผสม (ยอดเป็นรอบ → F2 · อื่น → F0)
+- `simDetectCycle` 12 เดือนล่าสุด: CV ≥ 0.35 และ autocorrelation lag 2/3 ≥ 0.2 และมากกว่า lag 1 + 0.15 · `simVerdict` เทียบ F0: ดีกว่า = ขาดน้อยลง และค้างคลังเพิ่ม ≤ tol % (ค่าเริ่มต้น 10)
+- แท็บ สรุปรายสูตร (`#sim-table-sum`) / ราย รพ.สต. / รายยา (ป้าย "ยอดเป็นรอบ", `#sim-only-cyclic`) · คลิกยา → กราฟ `#sim-chart` ยอดใช้ vs F0 vs สูตรที่เทียบ + ตารางรายเดือน · CSV · ค่าเริ่มต้น 24 เดือนล่าสุด z 1.645 กันชน 10%
+- เปลี่ยนสูตรจริงต้องเสนอแผนแยกและได้รับอนุมัติก่อน · tests/v637.js
 

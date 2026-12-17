@@ -39,7 +39,7 @@ const histReq=(m,y)=>({hospitalId:'H1',month:m,year:y,status:'Completed',created
 const base={
   master_drugs:{D1:{drug_id:'D1',drug_name:'Paracetamol',unit_id:'U1',type:'1',price:50,pack_size:100,status:'Active'},D2:{drug_id:'D2',drug_name:'Amoxicillin',unit_id:'U1',type:'1',price:80,pack_size:100,status:'Active'},D3:{drug_id:'D3',drug_name:'ORS',unit_id:'U1',type:'1',price:5,pack_size:50,status:'Active'}},
   master_unit:{U1:{unit_id:'U1',unit_name:'เม็ด'}},config:{signers:{director_name:'ผอ',director_position:'ผอ'}},master_depts:{},
-  master_hospitals:{H1:{hospital_id:'H1',hospital_name:'รพ.สต.ทดสอบ'}},
+  master_hospitals:{H1:{hospital_id:'H1',hospital_name:'รพ.สต.ทดสอบ'}},vmi_initial_counts:{H1:{hospital_id:'H1',exempt:true}},
   config_par:{p1:{hospital_id:'H1',drug_id:'D1',par_qty:1500},p2:{hospital_id:'H1',drug_id:'D2',par_qty:300},p3:{hospital_id:'H1',drug_id:'D3',par_qty:500}},
   current_excess:{'H1_D1':{hospital_id:'H1',drug_id:'D1',excess_balance:500},'H1_D2':{hospital_id:'H1',drug_id:'D2',excess_balance:100}},
   users:{h1:{name:'จนท ทดสอบ',role:'hospital',hospital_id:'H1',email:'h@x',line_user_id:'x'},a1:{name:'แอดมิน',role:'admin',email:'a@x',line_user_id:'x'}}};

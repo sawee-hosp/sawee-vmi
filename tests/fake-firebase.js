@@ -35,10 +35,12 @@
   };
   let tick = 0;
   const now = () => { const ms = Date.now(); tick += 1; return new Timestamp(Math.floor(ms / 1000), (ms % 1000) * 1e6 + (tick % 1000000)); };
-  const apply = (prev, patch, merge) => {
+  const isPlain = (v) => v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Timestamp) && !v.__fv && Object.getPrototypeOf(v) === Object.prototype;
+  const apply = (prev, patch, merge, deep) => {
     const out = merge ? { ...(prev || {}) } : {};
     Object.entries(patch).forEach(([k, v]) => {
-      if (v && v.__fv === 'ts') out[k] = now();
+      if (deep && isPlain(v) && isPlain(out[k])) out[k] = apply(out[k], v, true, true); // set(..., {merge:true}) = deep merge แบบ Firestore จริง
+      else if (v && v.__fv === 'ts') out[k] = now();
       else if (v && v.__fv === 'del') delete out[k];
       else if (v && v.__fv === 'inc') out[k] = (Number(out[k]) || 0) + v.v;
       else if (v && v.__fv === 'au') out[k] = [...new Set([...(out[k] || []), ...v.v])];
@@ -50,7 +52,7 @@
   class DocRef {
     constructor(c, id) { this.id = id; this._c = c; this.parent = { id: c }; }
     async get() { countReads(this._c + '/doc', 1); return snapDoc(this._c, this.id); }
-    async set(data, opt) { col(this._c).set(this.id, apply(col(this._c).get(this.id), data, opt && opt.merge)); window.__WRITES = (window.__WRITES || 0) + 1; }
+    async set(data, opt) { col(this._c).set(this.id, apply(col(this._c).get(this.id), data, opt && opt.merge, opt && opt.merge)); window.__WRITES = (window.__WRITES || 0) + 1; }
     async update(data) { if (!col(this._c).has(this.id)) throw new Error('update missing ' + this._c + '/' + this.id); col(this._c).set(this.id, apply(col(this._c).get(this.id), data, true)); window.__WRITES = (window.__WRITES || 0) + 1; }
     async delete() { col(this._c).delete(this.id); }
   }

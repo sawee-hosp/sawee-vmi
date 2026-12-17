@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.38.0';
+const APP_VERSION = '6.39.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1176,6 +1176,55 @@ const stockSourceOfLots = (lots) => {
   if (ls.some((l) => toNonNegativeNumber(l.assumed_used_qty) > 0)) return { kind: 'assumed', at: 0 };
   return { kind: 'system', at: 0 };
 };
+// ===== v6.39 เฟส A: นับยาตั้งต้น (initial stock) — vmi_initial_counts/{hospitalId}
+// items.{drugId} = { state:'counted'|'none', lots:[{lot_no, expiry YYYYMMDD, qty หน่วยย่อย}], added, updated_at, updated_by_name }
+// สถานะใบ: InProgress → Applying → Completed (แอดมินเปิดกลับ = InProgress + count_id ใหม่) · exempt = แอดมินยกเว้น
+const INITIAL_COUNT_REQUIRED_FROM = 2027 * 12 + 1; // รอบ 4/2570 (เดือน 1/2027) เป็นต้นไป
+const initialCountRequiredFor = (month, year) => (Number(year) * 12 + Number(month)) >= INITIAL_COUNT_REQUIRED_FROM;
+const initialCountLotOk = (l) => !!l && /^\d{8}$/.test(String(l.expiry || '')) && Number.isFinite(Number(l.qty)) && Number(l.qty) > 0;
+const initialCountLotBlank = (l) => !l || (!String(l.lot_no || '').trim() && !String(l.expiry || '').trim() && (l.qty === '' || l.qty === null || l.qty === undefined));
+// สถานะรายยา: todo (ยังไม่นับ) · incomplete (กรอกไม่ครบ) · counted · none (ยืนยันไม่มียา)
+const initialCountDrugState = (entry) => {
+  if (!entry) return 'todo';
+  if (entry.state === 'none') return 'none';
+  const lots = (entry.lots || []).filter((l) => !initialCountLotBlank(l));
+  if (!lots.length) return 'todo';
+  return lots.every(initialCountLotOk) ? 'counted' : 'incomplete';
+};
+const initialCountDrugQty = (entry) => (entry && entry.state !== 'none' ? (entry.lots || []).filter(initialCountLotOk).reduce((s, l) => s + Number(l.qty), 0) : 0);
+const initialCountProgress = (doc, drugIds) => {
+  const items = (doc && doc.items) || {};
+  const out = { total: 0, counted: 0, none: 0, incomplete: 0, todo: 0 };
+  (drugIds || []).forEach((id) => { out.total++; out[initialCountDrugState(items[String(id)])]++; });
+  out.done = out.counted + out.none;
+  out.complete = out.total > 0 && out.done === out.total;
+  return out;
+};
+// วันหมดอายุที่พิมพ์: 31/12/2027 · 31/12/70 · 12/2027 (= สิ้นเดือน) · 2027-12-31 · ปี พ.ศ. (>2400) แปลงเป็น ค.ศ. → YYYYMMDD หรือ ''
+const parseExpInput = (raw) => {
+  const s = String(raw || '').trim().replace(/[.\-\s]+/g, '/');
+  if (!s) return '';
+  if (/^\d{8}$/.test(s)) return s;
+  let d = null, m, y;
+  let p = s.split('/').filter(Boolean);
+  if (p.length === 3 && p[0].length === 4) p = [p[2], p[1], p[0]];
+  if (p.length === 3) { d = Number(p[0]); m = Number(p[1]); y = p[2]; }
+  else if (p.length === 2) { m = Number(p[0]); y = p[1]; }
+  else return '';
+  if (!/^\d{2}(\d{2})?$/.test(String(y))) return '';
+  y = Number(y); if (y < 100) y += (y >= 60 ? 2500 : 2000); if (y > 2400) y -= 543;
+  if (!(m >= 1 && m <= 12) || y < 2000 || y > 2100) return '';
+  const last = new Date(y, m, 0).getDate();
+  if (d === null) d = last;
+  if (!(d >= 1 && d <= last)) return '';
+  return String(y) + String(m).padStart(2, '0') + String(d).padStart(2, '0');
+};
+const formatExpYmd = (e) => /^\d{8}$/.test(String(e || '')) ? String(e).slice(6, 8) + '/' + String(e).slice(4, 6) + '/' + String(e).slice(0, 4) : '';
+const initialCountDone = (doc) => !!doc && (doc.status === 'Completed' || doc.exempt === true);
+// ยอดใช้ รบ.301 ของรอบ M สิ้นสุดวันที่ 20 ของเดือน M−1 → นับหลังวันนั้น = ยอดนับหักการใช้แล้ว (ไม่หักซ้ำ)
+const initialCountUsageEnd = (month, year) => { const m = Number(month) === 1 ? 12 : Number(month) - 1; const y = Number(month) === 1 ? Number(year) - 1 : Number(year); return y + '-' + String(m).padStart(2, '0') + '-20'; };
+const initialCountCoversUsage = (doc, month, year) => !!doc && doc.status === 'Completed' && /^\d{4}-\d{2}-\d{2}$/.test(String(doc.count_ymd || '')) && String(doc.count_ymd) >= initialCountUsageEnd(month, year);
+
 // ===== v6.36 เฟส 3ข: 3.5 บันทึกยาขาด (ห้ามเก็บชื่อ/HN/เลขบัตรผู้ป่วย) · 3.6 รายงานควบคุมการเบิก
 const SHORTAGE_IMPACTS = { none: 'ไม่มีผลต่อผู้ป่วย', wait: 'ผู้ป่วยต้องรอ/นัดมารับใหม่', substitute: 'ให้ยาทดแทน', referred: 'ให้ไปรับที่ รพ./ส่งต่อ', missed: 'ผู้ป่วยขาดยา', other: 'อื่น ๆ' };
 const SHORTAGE_ACTIONS = { borrow: 'ยืมจาก รพ.สต. อื่น', emergency: 'เบิกใบ ฉ', hospital: 'ให้ผู้ป่วยไปรับที่ รพ.', substitute: 'ใช้ยาทดแทน', wait: 'รอรอบเบิกถัดไป', other: 'อื่น ๆ' };

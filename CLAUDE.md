@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.38.0 · Bridge v2.17.0 · sync_virtual_stock 1.3.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.39.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -12,7 +12,7 @@
   - `internal.html` หน่วยงานใน รพ. + ห้องยา (PharmacyReqView: ดึงยอดใช้ HOSxP, ประมาณการ, พิมพ์ใบเบิก, Draft "รอส่ง")
   - `shared.js` JS ล้วน (ไม่มี JSX) — utils, calcPharmacySuggestion, buildInternalReqFormHtml (ใบพิมพ์), Firestore read-saver (IndexedDB cache + delta sync, tombstones, app_meta epoch, write hooks)
   - HTML ใช้ React 18 + Babel in-page (`<script type="text/babel">`)
-- `firebase/` — firestore.rules (v6.36), firestore.indexes.json
+- `firebase/` — firestore.rules (v6.39), firestore.indexes.json
 - `api/line-webhook.js` — Vercel function (Node, ไม่มี dependency) env: LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN, LINE_BOT_ID, FIREBASE_SERVICE_ACCOUNT, LINE_MONTHLY_LIMIT
 - `bridge/SaweeRefill/` — PHP Bridge/CLI (มีเฉพาะไฟล์ที่เคยแก้) ติดตั้งจริงที่ `C:\SaweeRefill\` (public/ cli/ tools/ private/ logs/ cache/)
   - `C:\xampp\htdocs\SaweeRefill\invs_api.php` เป็นไฟล์จิ๋ว `require 'C:\\SaweeRefill\\public\\invs_api.php';`
@@ -360,3 +360,15 @@
 - v6.37 เดิมมีสูตรตามรอบนัด/พีค/ผสม + ตรวจยอดเป็นรอบ — ผลจริง (24 เดือน) แย่กว่าสูตรปัจจุบันและตัวตรวจรอบจับยาทั่วไปปน จึงถอดออกใน v6.38
 - `simVerdict` เทียบ F0: ดีกว่า = ขาดน้อยลง และค้างคลังเพิ่ม ≤ tol % · แท็บ สรุป/ราย รพ.สต./รายยา + กราฟ `#sim-chart` + CSV
 - เปลี่ยนสูตรจริงต้องเสนอแผนแยกและได้รับอนุมัติก่อน · tests/v638.js
+
+## v6.39 เฟส A นับยาตั้งต้น (ก่อนรอบ 4/2570 · sync_virtual_stock 1.4.0)
+- เอกสาร `vmi_initial_counts/{hospitalId}` {status InProgress|Applying|Completed, count_id, count_ymd, items{drugId:{state:''|'none', lots[{lot_no,exp_text,expiry YYYYMMDD,qty หน่วยย่อย}], added}}, exempt, summary, completed_*}
+- shared.js `parseExpInput` (dd/mm/yyyy · พ.ศ. · mm/yy = สิ้นเดือน · YYYYMMDD) · `initialCountDrugState` (todo/incomplete/counted/none) · `initialCountProgress` · `initialCountDone` (Completed หรือ exempt) · `initialCountRequiredFor` (ตั้งแต่ 1/2027 = รอบ 4/2570) · `initialCountCoversUsage` (count_ymd ≥ วันที่ 20 ของเดือนก่อนรอบ)
+- คลังยาของฉัน (MyStockView) เปิดโหมดตารางเป็นค่าเริ่มต้น (`rxfill_stock_view2`) + แท็บ "นับยาตั้งต้น" (`InitialCountView` `#init-count`): ปุ่ม `#init-count-start` · รายการ = par + ยาที่เคยเบิก/ใบ ฉ/มีล็อต + วัคซีนทั้งหมด + เพิ่มเอง (`#init-count-add`) · หลาย Lot ต่อยา (Lot ไม่บังคับ, EXP บังคับ, จำนวนหน่วยย่อยที่สุด) · dropdown Lot จากประวัติ (vmi_virtual_lots + snapshot INVS ของใบ) เลือกแล้วเติม EXP · "ไม่มียานี้" (state none) · บันทึกอัตโนมัติรายยา · แถบความคืบหน้า · แถวที่แก้ค้างในตัวกรอง "ยังไม่นับ"
+- ยืนยันนับเสร็จ (`#init-count-apply` เมื่อครบทุกรายการ): transaction → Applying · ปิดล็อตเดิม (remaining 0/active false, event INITIAL_COUNT_RESET) · ล็อตใหม่ `{hosp}__INIT__{count_id}__{drug}__{i}` source_type INITIAL_COUNT (กดซ้ำไม่สร้างซ้ำ) · current_excess = ยอดนับ · vmi_stock_counts kind INITIAL · audit INITIAL_COUNT_START/COMPLETE · แอดมินเปิดกลับ (`#init-count-reopen`, count_id ใหม่) / ยกเว้น (`#init-count-exempt`, `.init-exempt-btn` ใน `#init-count-admin` หน้าสถานะตรวจนับ)
+- บล็อกเบิกรอบ 1/2027 ขึ้นไปจนนับเสร็จ (`#init-count-block`, แอดมินไม่ถูกบล็อก) · แบนเนอร์แดชบอร์ด `#init-count-banner`
+- ใบรอบที่ยอดนับครอบคลุมช่วงยอดใช้ (รอบ 4/2570): คงเหลือจริง = ยอดนับ + ใบ ฉ หลังวันนับ (`actualStockFromInitial`) · ไม่ตัดยอดใช้ รบ.301 จาก Lot ตอนส่ง · ใบเก็บ `initial_count_base` · `#init-count-base-note` · รอบถัดไปตัด FEFO ตามเดิม
+- ใบ ฉ: ยาที่ไม่อยู่ใน config_par (Active) = ข้อสังเกต (เดิมบล็อก → แปลงเป็นใบ ฉ ไม่สำเร็จ) · ใบเบิกถัดไปเพิ่มยาใบ ฉ ที่ไม่มีในรายการเป็นรายการใหม่ (`emergencyOnlyAdded`)
+- rules v6.39: `vmi_initial_counts` รพ.สต. สร้าง/แก้ของตัวเองขณะยังไม่ Completed แตะ exempt/reopened ไม่ได้ · `vmi_virtual_lots` รพ.สต. สร้างล็อต source_type INITIAL_COUNT ของตัวเองได้
+- Bridge `cli/sync_virtual_stock.php` 1.4.0: นับเสร็จแล้ว = ไม่ประมวลผลใบที่อนุมัติก่อน completed_at · meta ยังไม่ initialized = ตั้ง cutover = completed_at ไม่สร้าง INVS_BASELINE
+- tests/v639.js (fake-firebase: set merge = deep merge แบบ Firestore จริง)

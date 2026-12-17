@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.40.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.41.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -378,3 +378,13 @@
 - ช่อง "ยอดเหลือ" ของรายการที่ใช้ยอดนับตั้งต้น (`actualStockFromInitial`) = ยอดนับ (+ใบ ฉ หลังนับ) + ป้าย "ยอดนับ" (`.init-stock-cell`)
 - แอดมินแก้ผลนับหลังยืนยัน (`#init-count-admin-edit` → `#init-count-admin-save`, ไม่ต้องเปิดกลับ): เทียบล็อต INITIAL_COUNT ของ count_id ตาม index → initial_qty = ใหม่, remaining = เดิม + ส่วนต่าง (≥0) · ลบ Lot = 0 · เพิ่ม Lot = ล็อตใหม่ · เครดิต += ส่วนต่างรวม · event INITIAL_COUNT_FIX · ปรับ vmi_stock_counts INITIAL · audit INITIAL_COUNT_ADMIN_FIX · ใบเบิกที่บันทึกยอดนับแล้วไม่แก้ตาม
 - tests/v640.js
+
+## v6.41 เฟส C แจ้งเตือนแอดมิน (ntfy) · ส่งกลับ รบ.301 ผิดรูปแบบ
+- `api/admin-notify.js` POST {idToken, collection, id} — เซิร์ฟเวอร์อ่านเอกสารเอง ตรวจเจ้าของ/สถานะ แล้วสร้างข้อความ (ไม่เชื่อข้อความจากเว็บ · ไม่มีข้อมูลผู้ป่วย) → ntfy
+  - env: `NTFY_TOPIC` (ลับ ไม่มี = ไม่ส่ง), `NTFY_SERVER` (ค่าเริ่มต้น https://ntfy.sh), `NTFY_TOKEN` (ไม่บังคับ) · แจ้งทุกเวลา · ผู้เรียกเป็นแอดมิน = ไม่ส่ง
+  - เหตุการณ์: requisitions Pending (รบ.301 + ลิงก์ไฟล์), rpst_emergency (priority 5), stock_returns Submitted, drug_shortages Active, vmi_initial_counts Completed, internal_requisitions Pending, internal_urgent Active
+  - กันซ้ำ `ntfy_logs/{col}__{id}__{เวลา submitted/created}` (เขียนจากเซิร์ฟเวอร์เท่านั้น ไม่ต้องแก้ rules)
+  - shared.js `rxNotifyAdmin(collection, id)` เรียกหลังบันทึกสำเร็จ (app.html: ใบเบิก/ใบ ฉ/คืนยา/ยาขาด/นับตั้งต้น · internal.html: ใบภายใน/ใบด่วน)
+- แอดมิน ViewReqView `#req-reject-rb` "ส่งกลับ – รบ.301 ผิดรูปแบบ" → `#rb-reject-modal` (`RB301_REJECT_REASONS` ช่วงวันที่ผิด/ไม่ใช่ไฟล์ รบ.301/ไม่ได้นำเข้า/อื่น ๆ + หมายเหตุ) → transaction Rejected, `reject_kind:'rb301'`, reject_reason/_text/note · audit REQUISITION_REJECT_RB301 · line-notify action `rejected` แจ้ง จนท. รพ.สต.
+  - รพ.สต. เห็นเหตุผลที่แดชบอร์ด (`#dash-reject-reason`) และหน้าแก้ใบ (`#req-rejected-reason`)
+- tests/v641.js

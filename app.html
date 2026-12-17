@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.39.0"></script>
+  <script src="shared.js?v=6.41.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.39.0';
+      var need = '6.41.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -822,6 +822,7 @@
           };
           await db.collection('rpst_emergency').doc(id).set(doc);
           await writeAuditLog(ctx.currentUser, 'RPST_EMERGENCY_CREATE', 'rpst_emergency', id, { hospital_id: hospId, item_count: doc.item_count });
+          rxNotifyAdmin('rpst_emergency', id);
           ctx.showToast('บันทึกใบเบิกฉุกเฉินแล้ว — สามารถรับยาได้เลย');
           doPrint(doc);
           setItems([]); setReason(''); setMode('list'); await load();
@@ -1527,6 +1528,7 @@
                    <><i className="fa-solid fa-boxes-packing mr-2"></i> ทำเรื่องเติมยา</>}
                 </button>
               )}
+              {isHospital && currentMonthReq?.status === 'Rejected' && currentMonthReq.reject_reason_text && <div id="dash-reject-reason" className="w-full rounded-xl border border-red-300 bg-red-50 px-4 py-2 text-sm font-bold text-red-800"><i className="fa-solid fa-rotate-left mr-1"></i>ใบรอบนี้ถูกส่งกลับ — เหตุผล: {currentMonthReq.reject_reason_text}{currentMonthReq.reject_note ? ` · ${currentMonthReq.reject_note}` : ''}</div>}
               {isHospital && (
                 <button
                   onClick={() => ctx.setCurrentView('vaccine_req')}
@@ -1608,7 +1610,7 @@
                                   <td className="p-3 text-center">
                                      {req ? (
                                         req.status === 'Completed' ? <span className="text-emerald-600 font-bold"><i className="fa-solid fa-check-circle"></i> จัดยาแล้ว</span> :
-                                        req.status === 'Rejected' ? <span className="text-red-600 font-bold"><i className="fa-solid fa-circle-xmark"></i> ไม่อนุมัติ / รอแก้ไข</span> :
+                                        req.status === 'Rejected' ? <span className="text-red-600 font-bold"><i className="fa-solid fa-circle-xmark"></i> ไม่อนุมัติ / รอแก้ไข{req.reject_reason_text && <span className="block text-[11px] font-normal">เหตุผล: {req.reject_reason_text}</span>}</span> :
                                         req.status === 'ApprovalFailed' ? <span className="text-red-600 font-bold"><i className="fa-solid fa-triangle-exclamation"></i> อนุมัติไม่สำเร็จ</span> :
                                         req.status === 'Approving' ? <span className="text-blue-600 font-bold"><i className="fa-solid fa-spinner fa-spin"></i> กำลังอนุมัติ</span> :
                                         <span className="text-amber-500 font-bold"><i className="fa-solid fa-clock"></i> ส่งบิลแล้ว (รอจัด)</span>
@@ -1873,6 +1875,7 @@ const ReturnDrugView = ({ ctx }) => {
             tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'STOCK_RETURN', 'stock_returns', returnId, { hospital_id: hospId, item_count: items.length, manual_item_count: manual.length, total_value: returnDoc.totalValue,
               credit_changes: creditLog, credit_review_needed: creditLog.some(c => c.credit_missing || c.credit_shortfall > 0 || c.credit_lot_mismatch) }));
           });
+          rxNotifyAdmin('stock_returns', returnRef.id);
           try {
             const done = new Set(items.map(i => String(i.drugId)));
             const q = JSON.parse(localStorage.getItem(returnQueueKey) || '[]');
@@ -2078,6 +2081,7 @@ const ReturnDrugView = ({ ctx }) => {
           if (id) await db.collection('drug_shortages').doc(id).update(data);
           else { const ref = db.collection('drug_shortages').doc(); id = ref.id; await ref.set({ ...data, created_by_uid: ctx.currentUser.uid, created_by_name: safeText(ctx.currentUser.name), created_at: firebase.firestore.FieldValue.serverTimestamp() }); }
           await writeAuditLog(ctx.currentUser, form._id ? 'DRUG_SHORTAGE_UPDATE' : 'DRUG_SHORTAGE_CREATE', 'drug_shortages', id, { hospital_id: data.hospitalId, drug_id: data.drugId, start_ymd: data.start_ymd, days_short: data.days_short }).catch(() => {});
+          if (!form._id) rxNotifyAdmin('drug_shortages', id);
           ctx.showToast('บันทึกยาขาดแล้ว'); setForm(null); setReload(x => x + 1);
         } catch (e) { ctx.showToast('บันทึกไม่สำเร็จ: ' + (e?.message || e), 'error'); }
         finally { setSaving(false); }
@@ -2956,6 +2960,7 @@ const ReturnDrugView = ({ ctx }) => {
           await ref.update({ status: 'Completed', completed_at: ts(), completed_by_uid: ctx.currentUser.uid, completed_by_name: safeText(ctx.currentUser.name), count_ymd: safeText(countYmd),
             summary: { drugs: resultItems.length, none: resultItems.filter(x => x.none).length, lots: lotCount, value: Math.round(value * 100) / 100 }, updated_at: ts() });
           await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_COMPLETE', 'vmi_initial_counts', String(hospId), { hospital_id: String(hospId), count_id: cid, count_ymd: countYmd, drugs: resultItems.length, lots: lotCount, value: Math.round(value) })).catch(() => {});
+          if (!isAdmin) rxNotifyAdmin('vmi_initial_counts', String(hospId));
           ctx.showToast(`บันทึกผลนับยาตั้งต้นแล้ว ${resultItems.length} รายการ · ${lotCount} Lot`);
           await load(); onApplied && onApplied();
         } catch (e) { ctx.showToast('ยืนยันนับเสร็จไม่สำเร็จ: ' + (e?.message || e) + ' — กดยืนยันอีกครั้งได้ ระบบไม่บันทึกซ้ำ', 'error'); await load(); }
@@ -4912,6 +4917,7 @@ savedNewIdRef.current = newId;
              catch (e) { console.warn('[usage cut]', e?.message || e); }
            }
            if (savedReqForLocal && saveStatus === 'Pending') rxTaskDone(isAdmin ? 'adm_review' : 'rpst_calc');
+           if (saveStatus === 'Pending' && !isAdmin) rxNotifyAdmin('requisitions', savedReqId);
            if (savedReqForLocal && ctx.setAppDb) {
              ctx.setAppDb(prev => {
                const rest = (prev.requisitions || []).filter(r => String(r.id) !== String(savedReqForLocal.id));
@@ -5183,6 +5189,7 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
       return (
         <div className="animate-fade-in relative w-full print-safe-wrapper">
           {isProcessing && <FullScreenSpinner />}
+          {editingReq?.status === 'Rejected' && (editingReq.reject_reason_text || editingReq.reject_note) && <div id="req-rejected-reason" className="mb-3 rounded-xl border border-red-300 bg-red-50 px-4 py-2 text-sm text-red-800 font-bold no-print"><i className="fa-solid fa-rotate-left mr-2"></i>ใบนี้ถูกส่งกลับให้แก้ไข — เหตุผล: {editingReq.reject_reason_text || '-'}{editingReq.reject_note ? ` · ${editingReq.reject_note}` : ''}</div>}
           {initCountBase && <div id="init-count-base-note" className="mb-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-sm text-emerald-800 font-bold no-print"><i className="fa-solid fa-clipboard-check mr-2"></i>ใช้ยอดนับยาตั้งต้นวันที่ {formatThaiDate(initCount.count_ymd)} เป็น "คงเหลือจริง" ของรอบนี้ (นับหลังสิ้นช่วงยอดใช้ รบ.301 จึงไม่หักยอดใช้ซ้ำ) · ใบ ฉ ที่ออกหลังวันนับรวมเข้าให้แล้ว · แก้ยอดรายการได้ตามปกติ</div>}
 
           {/* Toolbar เล็ก ๆ — หน้าหลักยังคงเป็นกระดาษ */}
@@ -5670,6 +5677,13 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
       );
     };
 
+// v6.41 เฟส C: ส่งกลับใบเบิกเพราะไฟล์ รบ.301 ผิดรูปแบบ → แจ้ง LINE ผู้เบิก
+const RB301_REJECT_REASONS = [
+  { k: 'period', label: 'ช่วงวันที่ของไฟล์ รบ.301 ไม่ตรงรอบ (ต้องเป็น 21 ของ 2 เดือนก่อน ถึง 20 ของเดือนก่อน)' },
+  { k: 'not_rb301', label: 'ไม่ใช่ไฟล์ รบ.301 / รูปแบบไฟล์ไม่ถูกต้อง' },
+  { k: 'not_imported', label: 'แนบไฟล์แล้วแต่ไม่ได้นำเข้ายอดใช้ (ยอดใช้เป็น 0)' },
+  { k: 'other', label: 'อื่น ๆ (ระบุ)' }
+];
 const ViewReqView = ({ ctx }) => {
       const req = ctx.findReq(ctx.currentReqId);
       const [isApproving, setIsApproving] = useState(false);
@@ -6653,6 +6667,34 @@ const ViewReqView = ({ ctx }) => {
         } catch(e) { ctx.showToast(e.message, 'error'); } finally { setIsApproving(false); }
       };
 
+      const handleRejectRb301 = async () => {
+        const opt = RB301_REJECT_REASONS.find(o => o.k === rbReject?.reason);
+        if (!opt || (opt.k === 'other' && !safeText(rbReject.note))) return;
+        setRbReject(r => ({ ...r, busy: true }));
+        try {
+          const reqRef = db.collection('requisitions').doc(req.id);
+          const auditRef = db.collection('audit_logs').doc();
+          const reasonText = opt.k === 'other' ? safeText(rbReject.note) : opt.label;
+          await db.runTransaction(async (tx) => {
+            const snap = await tx.get(reqRef);
+            if (!snap.exists) throw new Error('ไม่พบใบเบิก');
+            const cur = snap.data();
+            if (!['Draft', 'Pending'].includes(cur.status)) throw new Error('ใบเบิกนี้ถูกเปลี่ยนสถานะแล้ว');
+            if (String(cur.invs_status || '').toUpperCase() === 'SENT' || cur.invs_sub_po_no) throw new Error('ใบเบิกนี้ส่งเข้า INVS แล้ว ส่งกลับไม่ได้');
+            tx.update(reqRef, { status: 'Rejected', is_printed: false, reject_kind: 'rb301', reject_reason: opt.k, reject_reason_text: reasonText, reject_note: opt.k === 'other' ? '' : safeText(rbReject.note),
+              rejected_at: firebase.firestore.FieldValue.serverTimestamp(), rejected_by_uid: ctx.currentUser.uid, rejected_by_name: safeText(ctx.currentUser.name), updated_at: firebase.firestore.FieldValue.serverTimestamp() });
+            tx.set(auditRef, buildAuditPayload(ctx.currentUser, 'REQUISITION_REJECT_RB301', 'requisitions', req.id, { hospital_id: req.hospitalId, reason: opt.k, note: safeText(rbReject.note) }));
+          });
+          let lineMsg = '';
+          try { const r = await callLineApi('/api/line-notify', { action: 'rejected', reqId: req.id }); lineMsg = r.sent ? ` · แจ้ง LINE ${r.sent} คน` : (r.note ? ' · ' + r.note : ''); }
+          catch (e) { lineMsg = ' · แจ้ง LINE ไม่สำเร็จ: ' + e.message; }
+          setRbReject(null);
+          ctx.showToast('ส่งกลับใบเบิกให้แก้ไขแล้ว' + lineMsg);
+          await ctx.refreshData();
+          ctx.setCurrentView('dashboard');
+        } catch (e) { ctx.showToast(e.message, 'error'); setRbReject(r => r && ({ ...r, busy: false })); }
+      };
+
       const handleDeleteReq = async () => {
         setIsApproving(true);
         try {
@@ -6743,6 +6785,7 @@ const ViewReqView = ({ ctx }) => {
       };
       // v6.33 แอดมินแปลงใบเบิกรอบปกติที่ รพ.สต. ทำผิดแบบ (ควรเป็นใบ ฉ) → สร้าง rpst_emergency (Approved) + ลบใบเดิม ใน transaction เดียว
       const [convertEm, setConvertEm] = useState(null);
+      const [rbReject, setRbReject] = useState(null); // v6.41 ส่งกลับ รบ.301 ผิดรูปแบบ
       const canConvertEm = isAdmin && !!req && !req.invs_sub_po_no && ['Draft','Pending','Rejected','ApprovalFailed'].includes(req.status);
       const emItemsFromReq = (r) => (r?.items || []).map(it => ({ drugId: String(it.drugId), name: safeText(it.name), unit: safeText(it.unit), packSize: safePackSize(it.packSize), price: toNonNegativeNumber(it.price), type: safeText(it.type || '1'),
         qty: toNonNegativeNumber(it.dispenseQty ?? it.finalRequestedQty) })).filter(it => it.qty > 0 && it.type !== '6');
@@ -6909,6 +6952,7 @@ const ViewReqView = ({ ctx }) => {
               {canApproveReq && !invsSent && <span className="inline-flex items-center gap-2"><PickPlanBadge source="rpst" reqId={req.id} ctx={ctx} /><PickSlipButton req={{ ...req, items: editableItems }} ctx={ctx} source="rpst" unitTitle={hosp?.hospital_name || req.hospitalId} /></span>}
               {canApproveReq && (
                  <>
+                    {isPending && <button id="req-reject-rb" onClick={() => setRbReject({ reason: '', note: '' })} disabled={isApproving} className="bg-white border-2 border-orange-500 text-orange-600 px-4 py-2 rounded-xl font-bold shadow hover:bg-orange-50 transition"><i className="fa-solid fa-rotate-left mr-1"></i>ส่งกลับ – รบ.301 ผิดรูปแบบ</button>}
                     {isPending && <button onClick={() => ctx.setConfirmDialog({ title: 'ยืนยันไม่อนุมัติ', message: 'คุณต้องการไม่อนุมัติใบเบิกนี้ใช่หรือไม่?', icon: 'fa-xmark', iconColor: 'text-red-500', confirmBtnClass: 'bg-red-600 hover:bg-red-700', confirmText: 'ไม่อนุมัติ', onConfirm: handleRejectReq })} disabled={isApproving} className="bg-white border-2 border-red-500 text-red-600 px-6 py-2 rounded-xl font-bold shadow hover:bg-red-50 transition">ไม่อนุมัติ</button>}
                     <button onClick={() => (canSendInvs ? ctx.setConfirmDialog({ title: 'ส่งเข้า INVS และยืนยันจัดยา', message: 'ใบนี้ยังไม่ได้ส่งเข้า INVS — ระบบจะบันทึกการแก้ไข (ถ้ามี) แล้วเปิดหน้าตรวจก่อนส่ง เมื่อส่ง INVS สำเร็จจะยืนยันจัดยาให้ต่อทันที', icon: 'fa-database', confirmText: 'ตรวจ INVS ต่อ', onConfirm: () => handleInvsPreflight(true) }) : ctx.setConfirmDialog({ title: isApprovalFailed ? 'ลองอนุมัติอีกครั้ง' : 'ยืนยันจัดยา', message: isApprovalFailed ? 'การอนุมัติครั้งก่อนล้มเหลว ระบบจะเขียนข้อมูลเดิมซ้ำแบบ idempotent แล้ว finalize อีกครั้ง' : 'คุณตรวจสอบยอดและต้องการจัดยานี้ใช่หรือไม่?', icon: 'fa-check-double', confirmText: isApprovalFailed ? 'ลองใหม่' : 'ยืนยันจัดยา', onConfirm: handleApprove }))} disabled={isApproving || isInvsBusy} className="bg-gradient-main text-white px-6 py-2 rounded-xl font-bold shadow-lg flex items-center hover:scale-105">{isApproving ? '...' : <span><i className="fa-solid fa-check-double mr-2"></i> {isApprovalFailed ? 'ลองอนุมัติอีกครั้ง' : canSendInvs ? 'ส่ง INVS + บันทึกจัดยา' : 'บันทึกจัดยาแล้ว'}</span>}</button>
                  </>
@@ -7251,6 +7295,18 @@ const ViewReqView = ({ ctx }) => {
             </Modal>
           )}
 
+          {rbReject && (
+            <Modal isOpen={true} title="ส่งกลับใบเบิก – ไฟล์ รบ.301 ผิดรูปแบบ" onClose={() => !rbReject.busy && setRbReject(null)} maxWidth="max-w-xl">
+              <div id="rb-reject-modal" className="space-y-3 text-sm">
+                <p className="text-slate-600">ใบจะกลับเป็น <b>ส่งกลับแก้ไข</b> ให้ รพ.สต. แก้แล้วส่งใหม่ และแจ้ง LINE ผู้ใช้ของ รพ.สต. นี้ที่ผูก LINE พร้อมเหตุผล</p>
+                {RB301_REJECT_REASONS.map(o => <label key={o.k} className={`rb-reject-opt flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${rbReject.reason === o.k ? 'border-orange-400 bg-orange-50' : 'border-slate-200'}`} data-k={o.k}>
+                  <input type="radio" name="rb-reject" checked={rbReject.reason === o.k} onChange={() => setRbReject(r => ({ ...r, reason: o.k }))} className="mt-1" /><span>{o.label}</span></label>)}
+                <label className="block font-bold text-slate-700">{rbReject.reason === 'other' ? 'ระบุเหตุผล *' : 'หมายเหตุเพิ่มเติม (ไม่บังคับ)'}<textarea id="rb-reject-note" value={rbReject.note} onChange={e => setRbReject(r => ({ ...r, note: e.target.value }))} rows={2} className="mt-1 w-full border rounded-lg px-3 py-2 font-normal" /></label>
+                <div className="flex justify-end gap-2"><button onClick={() => setRbReject(null)} disabled={rbReject.busy} className="px-4 py-2 rounded-xl bg-slate-100 font-bold">ยกเลิก</button>
+                  <button id="rb-reject-go" onClick={handleRejectRb301} disabled={rbReject.busy || !rbReject.reason || (rbReject.reason === 'other' && !safeText(rbReject.note))} className="px-4 py-2 rounded-xl bg-orange-600 text-white font-bold disabled:opacity-40">{rbReject.busy ? 'กำลังส่งกลับ...' : 'ส่งกลับ + แจ้ง LINE'}</button></div>
+              </div>
+            </Modal>
+          )}
           {convertEm && (
             <Modal isOpen={true} title="แปลงเป็นใบเบิกฉุกเฉิน (ใบ ฉ)" onClose={() => !convertEm.busy && setConvertEm(null)} maxWidth="max-w-2xl">
               <div id="convert-em-modal" className="space-y-3 text-sm">

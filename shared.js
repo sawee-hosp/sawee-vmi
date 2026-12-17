@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.39.0';
+const APP_VERSION = '6.41.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -2723,3 +2723,16 @@ function rxPwaRemindOnLogin(uid) {
     // Chrome/Edge ไม่ส่งสัญญาณ = ติดตั้งแล้ว (หรือเบราว์เซอร์ไม่รองรับ) → ไม่เตือน
   }, 3500);
 }
+
+// ===== v6.41 เฟส C แจ้งเตือนแอดมินผ่าน ntfy =====
+// เรียกหลังบันทึกสำเร็จ (รพ.สต./หน่วยงาน) · เซิร์ฟเวอร์ /api/admin-notify อ่านเอกสารจริง ตรวจเจ้าของ สร้างข้อความเอง · ผิดพลาดเงียบ ไม่กระทบการทำงาน
+const rxNotifyAdmin = (collection, id) => {
+  try {
+    if (!id) return;
+    try { (window.__rxNotifyLog = window.__rxNotifyLog || []).push(collection + '/' + id); } catch (e) {}
+    if (!/^https?:$/.test(location.protocol)) return;
+    const u = firebase.auth().currentUser; if (!u) return;
+    u.getIdToken().then(idToken => fetch('/api/admin-notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idToken, collection, id: String(id) }) }))
+      .catch(e => console.warn('admin notify:', e && e.message));
+  } catch (e) { console.warn('admin notify:', e && e.message); }
+};

@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.38.0"></script>
+  <script src="shared.js?v=6.39.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.38.0';
+      var need = '6.39.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -727,7 +727,11 @@
         const target = emergencyTargetOf(ctx, hospId, it.drugId); const max = getMaximumQty(drug || it);
         if (!drug) errors.push(`${it.name}: ไม่พบในฐานข้อมูลยา`);
         else if (isDrugDiscontinued(drug)) errors.push(`${it.name}: ยกเลิกการใช้แล้ว`);
-        else if (!par) errors.push(`${it.name}: ไม่อยู่ในรายการยาของ รพ.สต.`);
+        else if (!par) {
+          // v6.39 ยาใช้งาน (Active) แต่ยังไม่อยู่ในรายการประจำ รพ.สต. = เตือน (ผ่าน) · ใบเบิกรอบถัดไปเพิ่มเป็นรายการใหม่พร้อมยอดใบ ฉ ให้เอง
+          warnings.push(`${it.name}: ยังไม่อยู่ในรายการยาประจำของ รพ.สต. — ใบเบิกรอบถัดไปจะเพิ่มเป็นรายการใหม่ให้อัตโนมัติ`);
+          if (String(drug.type) === '6') warnings.push(`${it.name}: วัคซีน — ไม่รวมเข้าใบเบิกหลัก (ห้องยาจัดการกับแบบ ว.3/1 / INVS เอง)`);
+        }
         else {
           // v6.9.1 เกิน Target / ยอดสูงสุด = เตือน (ยังผ่าน) เผื่อค่า Target/Max ในระบบไม่ถูกต้อง — แอดมินเห็นในใบ
           if (target <= 0) warnings.push(`${it.name}: ยังไม่มี Target Stock ในระบบ`);
@@ -1405,6 +1409,21 @@
       )
     };
 
+    // v6.39 แดชบอร์ด รพ.สต.: ยังนับยาตั้งต้นไม่เสร็จ → แถบใหญ่พาไปหน้านับ
+    const InitialCountBanner = ({ ctx }) => {
+      const hid = safeText(ctx.currentUser?.hospital_id);
+      const [d, setD] = useState(undefined);
+      useEffect(() => { if (!hid) return; db.collection('vmi_initial_counts').doc(hid).get().then(s => setD(s.exists ? s.data() : null)).catch(() => setD(undefined)); }, [hid]);
+      if (d === undefined || initialCountDone(d)) return null;
+      const n = Object.values((d && d.items) || {}).filter(e => ['counted', 'none'].includes(initialCountDrugState(e))).length;
+      return (
+        <div id="init-count-banner" className="no-print rounded-2xl border-2 border-amber-400 bg-amber-50 p-5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="text-amber-900"><div className="text-xl font-black"><i className="fa-solid fa-clipboard-list mr-2"></i>ยังนับยาตั้งต้นไม่เสร็จ</div>
+            <div className="text-sm mt-1">ต้องนับยาทุกรายการ (รวมวัคซีน) และกด "ยืนยันนับเสร็จ" ก่อนเบิกรอบ 4/2570{n ? ` · บันทึกไว้แล้ว ${n} รายการ` : ''}</div></div>
+          <button onClick={() => { try { localStorage.setItem('rxfill_stock_tab', 'init'); } catch (e) {} ctx.setCurrentView('my_stock'); }} className="px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-lg font-black shadow whitespace-nowrap"><i className="fa-solid fa-clipboard-check mr-2"></i>{d && d.status ? 'นับต่อ' : 'เริ่มนับยา'}</button>
+        </div>
+      );
+    };
     const DashboardView = ({ ctx }) => {
       const isHospital = ctx.currentUser?.role === 'hospital';
       const isAdmin = ctx.currentUser?.role === 'admin';
@@ -1481,6 +1500,7 @@
         <div className="space-y-8 animate-fade-in w-full">
           {isAdmin && <DirectorSettingButton ctx={ctx} autoPrompt />}
           {isAdmin && <ReturnPendingBadge ctx={ctx} />}
+          {isHospital && <InitialCountBanner ctx={ctx} />}
           <div className="flex flex-col md:flex-row justify-between items-start md:items-end bg-white p-6 rounded-2xl shadow-sm border border-slate-100 gap-4 w-full">
             <div>
               <h2 className="text-3xl font-extrabold text-slate-800">ภาพรวมระบบเติมยา VMI</h2>
@@ -2729,14 +2749,348 @@ const ReturnDrugView = ({ ctx }) => {
       const title = k === 'counted' ? 'ยอดจากการตรวจนับ/แก้ยอดจริง หลังรับล็อตล่าสุด' : k === 'assumed' ? 'ยังไม่ได้นับหลังรับยา — ระบบสมมติว่ามีเท่า Target Stock (หักล็อต EXP ใกล้สุดก่อน)' : k === 'system' ? 'ยังไม่ได้นับหลังรับยา — ใช้ยอดในระบบ (ไม่เกิน Target)' : '';
       return <span title={title} className={`stock-src stock-src-${k} inline-block rounded border px-1 py-0.5 font-bold leading-none ${small ? 'text-[8px]' : 'text-[10px]'} ${cls}`}>{k === 'counted' ? '✔ ' : k === 'assumed' ? '≈ ' : ''}{STOCK_SOURCE_LABEL[k]}{d ? ' ' + d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' }) : ''}</span>;
     };
+    // ===== v6.39 เฟส A: นับยาตั้งต้น (initial stock count) =====
+    // นับทุกยาที่ รพ.สต. เคยเบิก + รายการประจำ + วัคซีน · หลาย Lot ต่อยา (Lot ไม่บังคับ, EXP บังคับ, จำนวนหน่วยย่อยที่สุด) · บันทึกอัตโนมัติ
+    // ยืนยันนับเสร็จ = ปิดล็อตเดิม (ไม่ลบ) + สร้างล็อตใหม่ INITIAL_COUNT + เครดิต = ยอดนับ + vmi_stock_counts (kind INITIAL) + audit — ทำซ้ำได้ไม่ซ้ำ (doc id คงที่)
+    const initialCountSnapLots = (req) => {
+      const snap = Array.isArray(req.invs_dispense_snapshot) && req.invs_dispense_snapshot.length ? req.invs_dispense_snapshot
+        : (Array.isArray(req.invs_request_lot_snapshot) && req.invs_request_lot_snapshot.length ? req.invs_request_lot_snapshot : (req.invs_items_snapshot || []));
+      const out = [];
+      (snap || []).forEach(x => {
+        const id = safeText(x.drug_id || x.WORKING_CODE); if (!id) return;
+        let lots = [];
+        if (Array.isArray(x.lots_after) && x.lots_after.some(l => toSafeNumber(l.qty_issue) > 0)) lots = x.lots_after.filter(l => toSafeNumber(l.qty_issue) > 0);
+        else if (Array.isArray(x.alloc) && x.alloc.length) lots = x.alloc;
+        else if (x.lot_no) lots = [x];
+        lots.forEach(l => { if (safeText(l.lot_no) || safeText(l.expiry)) out.push({ drug_id: id, lot_no: safeText(l.lot_no), expiry: safeText(l.expiry) }); });
+      });
+      return out;
+    };
+    const InitialCountView = ({ ctx, hospId, isAdmin, virtualLots, onApplied }) => {
+      const ref = db.collection('vmi_initial_counts').doc(String(hospId));
+      const [doc, setDoc] = useState(undefined);
+      const [entries, setEntries] = useState({});
+      const entriesRef = useRef({});
+      const [emDocs, setEmDocs] = useState([]);
+      const [filter, setFilter] = useState('todo');
+      const [q, setQ] = useState('');
+      const [addQ, setAddQ] = useState('');
+      const [countYmd, setCountYmd] = useState(toYmd(new Date()));
+      const [saveState, setSaveState] = useState({});
+      const [applying, setApplying] = useState(false);
+      const timers = useRef({});
+      const ts = () => firebase.firestore.FieldValue.serverTimestamp();
+      const hospName = ctx.findHospital ? safeText(ctx.findHospital(hospId)?.hospital_name) : '';
+      const load = async () => {
+        try {
+          const [s, em] = await Promise.all([ref.get(), db.collection('rpst_emergency').where('hospitalId', '==', String(hospId)).get().catch(() => null)]);
+          const d = s.exists ? { id: s.id, ...s.data() } : null;
+          setDoc(d); entriesRef.current = (d && d.items) || {}; setEntries(entriesRef.current);
+          if (d && d.count_ymd) setCountYmd(d.count_ymd);
+          setEmDocs(em ? em.docs.map(x => x.data()) : []);
+        } catch (e) { setDoc(null); ctx.showToast('โหลดข้อมูลนับยาตั้งต้นไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+      };
+      useEffect(() => { load(); return () => Object.values(timers.current).forEach(clearTimeout); }, [hospId]);
+
+      const unitOf = (drug) => ctx.findUnitName ? ctx.findUnitName(drug) : safeText(drug?.unit_id);
+      const lotsBy = useMemo(() => { const m = new Map(); (virtualLots || []).forEach(l => { const k = String(l.drug_id); if (!m.has(k)) m.set(k, []); m.get(k).push(l); }); return m; }, [virtualLots]);
+      // รายการยา: รายการประจำ + ยาที่เคยเบิก (ใบเบิก/ใบ ฉ) + ล็อตในคลัง + วัคซีนทุกตัว + ที่เพิ่มเอง
+      const drugIds = useMemo(() => {
+        const ids = new Set();
+        (ctx.appDb.parLevels || []).forEach(p => { if (String(p.hospital_id) === String(hospId)) ids.add(String(p.drug_id)); });
+        (ctx.appDb.requisitions || []).forEach(r => { if (String(r.hospitalId) === String(hospId) && r.status !== 'Cancelled') (r.items || []).forEach(it => it.drugId && ids.add(String(it.drugId))); });
+        emDocs.forEach(d => (d.items || []).forEach(it => it.drugId && ids.add(String(it.drugId))));
+        (virtualLots || []).forEach(l => l.drug_id && ids.add(String(l.drug_id)));
+        (ctx.appDb.drugs || []).forEach(d => { if (String(d.type) === '6' && !isDrugDiscontinued(d)) ids.add(String(d.drug_id)); });
+        Object.keys(entries || {}).forEach(id => ids.add(String(id)));
+        return [...ids].filter(id => {
+          const drug = ctx.findDrug(id); if (!drug) return false;
+          if (!isDrugDiscontinued(drug)) return true;
+          return !!entries[id] || (lotsBy.get(id) || []).some(l => toNonNegativeNumber(l.remaining_qty) > 0);
+        });
+      }, [ctx.appDb, hospId, emDocs, virtualLots, entries, lotsBy]);
+      const rows = useMemo(() => drugIds.map(id => {
+        const drug = ctx.findDrug(id) || {};
+        return { id, drug, name: safeText(drug.drug_name, id), unit: unitOf(drug), pack: safePackSize(drug.pack_size), type: String(drug.type || '1'), loc: safeText(drug.invs_location), code: drugCodeLabel(id, drug.old_code), price: toNonNegativeNumber(drug.price) };
+      }).sort((a, b) => String(a.type).localeCompare(String(b.type), undefined, { numeric: true }) || compareByLocation(a.loc, a.name, b.loc, b.name)), [drugIds, ctx.appDb]);
+      // ตัวเลือก Lot: ล็อตที่ รพ.สต. นี้เคยได้รับ (คลังยาของฉัน + เอกสาร INVS ในใบเบิก) ล่าสุดขึ้นก่อน
+      const lotOptions = useMemo(() => {
+        const m = new Map();
+        const add = (id, lot_no, expiry, note) => { if (!lot_no) return; const k = String(id); if (!m.has(k)) m.set(k, new Map()); const mm = m.get(k); const key = lot_no + '|' + expiry; if (!mm.has(key)) mm.set(key, { lot_no, expiry, note }); };
+        (virtualLots || []).forEach(l => add(l.drug_id, safeText(l.lot_no), safeText(l.expiry), toNonNegativeNumber(l.remaining_qty) > 0 ? 'คลังยาของฉัน' : 'เคยรับ'));
+        (ctx.appDb.requisitions || []).filter(r => String(r.hospitalId) === String(hospId)).forEach(r => initialCountSnapLots(r).forEach(l => add(l.drug_id, l.lot_no, l.expiry, 'INVS ' + safeText(r.invs_sub_po_no))));
+        const out = new Map(); m.forEach((mm, k) => out.set(k, [...mm.values()].sort((a, b) => String(b.expiry).localeCompare(String(a.expiry))))); return out;
+      }, [virtualLots, ctx.appDb.requisitions, hospId]);
+
+      const progress = initialCountProgress({ items: entries }, drugIds);
+      const status = doc?.status || '';
+      const started = status === 'InProgress' || status === 'Applying';
+      const completed = status === 'Completed';
+      const canEdit = started && (isAdmin || status === 'InProgress' || status === 'Applying');
+
+      const saveDrug = async (id) => {
+        const e = entriesRef.current[id];
+        setSaveState(p => ({ ...p, [id]: 'saving' }));
+        try {
+          const clean = e ? { state: e.state === 'none' ? 'none' : (initialCountDrugState(e) === 'counted' ? 'counted' : ''), added: !!e.added,
+            lots: e.state === 'none' ? [] : (e.lots || []).filter(l => !initialCountLotBlank(l)).map(l => ({ lot_no: safeText(l.lot_no), expiry: safeText(l.expiry), exp_text: safeText(l.exp_text), qty: Number.isFinite(Number(l.qty)) && String(l.qty) !== '' ? Number(l.qty) : '' })),
+            updated_at: ts(), updated_by_uid: ctx.currentUser.uid, updated_by_name: safeText(ctx.currentUser.name) } : firebase.firestore.FieldValue.delete();
+          await ref.set({ items: { [id]: clean }, count_ymd: safeText(countYmd), updated_at: ts() }, { merge: true });
+          setSaveState(p => ({ ...p, [id]: 'saved' }));
+        } catch (err) { setSaveState(p => ({ ...p, [id]: 'error' })); ctx.showToast('บันทึกไม่สำเร็จ: ' + (err?.message || err), 'error'); }
+      };
+      const [keepIds, setKeepIds] = useState(() => new Set()); // แถวที่แก้ในรอบนี้ ค้างในตัวกรอง "ยังไม่นับ" (ไม่หายกลางคัน)
+      const setEntry = (id, fn) => {
+        if (!keepIds.has(id)) setKeepIds(p => { const n = new Set(p); n.add(id); return n; });
+        const cur = entriesRef.current[id] || { state: '', lots: [] };
+        const next = fn({ ...cur, lots: (cur.lots || []).map(l => ({ ...l })) });
+        entriesRef.current = { ...entriesRef.current }; if (next) entriesRef.current[id] = next; else delete entriesRef.current[id];
+        setEntries(entriesRef.current);
+        clearTimeout(timers.current[id]); setSaveState(p => ({ ...p, [id]: 'dirty' }));
+        timers.current[id] = setTimeout(() => { delete timers.current[id]; saveDrug(id); }, 700);
+      };
+      const flushSaves = async () => { const ids = Object.keys(timers.current); ids.forEach(id => clearTimeout(timers.current[id])); timers.current = {}; for (const id of ids) await saveDrug(id); };
+      const lotsForView = (id) => { const e = entries[id]; return e && e.state !== 'none' && (e.lots || []).length ? e.lots : (e && e.state === 'none' ? [] : [{ lot_no: '', exp_text: '', expiry: '', qty: '' }]); };
+      const editLot = (id, idx, field, value) => setEntry(id, e => {
+        const lots = (e.lots || []).length ? e.lots : [{ lot_no: '', exp_text: '', expiry: '', qty: '' }];
+        const l = { ...lots[idx] };
+        if (field === 'lot_no') {
+          l.lot_no = value;
+          const opt = (lotOptions.get(String(id)) || []).find(o => o.lot_no === value);
+          if (opt && opt.expiry && !l.expiry) { l.expiry = opt.expiry; l.exp_text = formatExpYmd(opt.expiry); }
+        } else if (field === 'exp') { l.exp_text = value; l.expiry = parseExpInput(value); }
+        else if (field === 'qty') { l.qty = value === '' ? '' : value; }
+        lots[idx] = l; return { ...e, state: '', lots };
+      });
+      const addLot = (id) => setEntry(id, e => ({ ...e, state: '', lots: [...((e.lots || []).length ? e.lots : [{ lot_no: '', exp_text: '', expiry: '', qty: '' }]), { lot_no: '', exp_text: '', expiry: '', qty: '' }] }));
+      const removeLot = (id, idx) => setEntry(id, e => { const lots = (e.lots || []).filter((_, i) => i !== idx); return { ...e, lots }; });
+      const markNone = (id) => setEntry(id, e => ({ ...e, state: e.state === 'none' ? '' : 'none', lots: e.state === 'none' ? [] : [] }));
+      const addDrug = (id) => { if (!entriesRef.current[id]) setEntry(id, () => ({ state: '', lots: [], added: true })); setAddQ(''); setFilter('all'); setQ(''); setTimeout(() => { const el = document.getElementById('ic-row-' + id); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 120); };
+      const removeAdded = (id) => setEntry(id, () => null);
+
+      const startCount = () => ctx.setConfirmDialog({
+        title: 'เริ่มนับยาใหม่ครั้งแรก?',
+        message: `ระบบจะแสดงรายการยาทั้งหมด ${drugIds.length} รายการให้นับใหม่ทีละ Lot (ยอดเดิมในคลังยาของฉันยังไม่ถูกลบจนกว่าจะกด "ยืนยันนับเสร็จ") · นับไม่เสร็จปิดเครื่องได้ ระบบบันทึกให้อัตโนมัติ`,
+        icon: 'fa-clipboard-list', iconColor: 'text-amber-600', confirmBtnClass: 'bg-amber-500 hover:bg-amber-600', confirmText: 'เริ่มนับ',
+        onConfirm: async () => {
+          try {
+            const cid = 'INIT' + Date.now();
+            await ref.set({ hospital_id: String(hospId), hospital_name: hospName, status: 'InProgress', count_id: cid, items: {}, count_ymd: toYmd(new Date()),
+              started_at: ts(), started_by_uid: ctx.currentUser.uid, started_by_name: safeText(ctx.currentUser.name), created_at: ts(), updated_at: ts() }, { merge: true });
+            await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_START', 'vmi_initial_counts', String(hospId), { hospital_id: String(hospId), count_id: cid })).catch(() => {});
+            await load(); setFilter('todo');
+          } catch (e) { ctx.showToast('เริ่มนับไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+        }
+      });
+
+      const applyCount = async () => {
+        if (applying) return;
+        setApplying(true);
+        try {
+          await flushSaves();
+          let cid = '';
+          await db.runTransaction(async tx => {
+            const s = await tx.get(ref); const d = s.data() || {};
+            if (!['InProgress', 'Applying'].includes(d.status)) throw new Error('สถานะการนับเปลี่ยนไปแล้ว กรุณาโหลดใหม่');
+            const pr = initialCountProgress(d, drugIds);
+            if (!pr.complete) throw new Error(`ยังนับไม่ครบ (เหลือ ${pr.total - pr.done} รายการ)`);
+            cid = safeText(d.count_id) || ('INIT' + Date.now());
+            tx.update(ref, { status: 'Applying', count_id: cid, count_ymd: safeText(countYmd), apply_started_at: ts(), apply_by_uid: ctx.currentUser.uid, apply_by_name: safeText(ctx.currentUser.name), updated_at: ts() });
+          });
+          const fresh = (await ref.get()).data() || {};
+          const items = fresh.items || {};
+          const lotSnap = await db.collection('vmi_virtual_lots').where('hospital_id', '==', String(hospId)).get();
+          const existing = new Map(lotSnap.docs.map(d => [d.id, d.data()]));
+          const exSnap = await db.collection('current_excess').where('hospital_id', '==', String(hospId)).get();
+          const exIds = new Set(exSnap.docs.map(d => d.id));
+          const who = { manual_adjusted_by_uid: ctx.currentUser.uid, manual_adjusted_by_name: safeText(ctx.currentUser.name) };
+          const groups = [];
+          // 1) ปิดล็อตเดิม (ไม่ลบ) — เหลือ 0 + เหตุการณ์
+          existing.forEach((l, id) => {
+            if (l.source_type === 'INITIAL_COUNT' && l.count_id === cid) return;
+            const old = toNonNegativeNumber(l.remaining_qty); if (old <= 0) return;
+            groups.push([
+              b => b.update(db.collection('vmi_virtual_lots').doc(id), { remaining_qty: 0, active: false, manual_adjusted_at: ts(), ...who, manual_adjust_reason: 'ปิดล็อตเดิม — นับยาตั้งต้น ' + countYmd, updated_at: ts() }),
+              b => b.set(db.collection('vmi_stock_events').doc(`${cid}__CLOSE__${id}`.slice(0, 240)), { hospital_id: String(hospId), drug_id: safeText(l.drug_id), lot_doc_id: id, lot_no: safeText(l.lot_no), expiry: safeText(l.expiry),
+                event_type: 'MANUAL_ADJUST', qty_delta: -old, before_qty: old, after_qty: 0, reason: 'ปิดล็อตเดิมเพื่อนับยาตั้งต้น ' + countYmd, actor_uid: ctx.currentUser.uid, actor_name: safeText(ctx.currentUser.name),
+                source: 'INITIAL_COUNT_RESET', count_id: cid, created_at: ts(), schema_version: APP_SCHEMA_VERSION })
+            ]);
+          });
+          // 2) ล็อตใหม่จากผลนับ + 3) เครดิต = ยอดนับ
+          const resultItems = []; let lotCount = 0, value = 0;
+          drugIds.forEach(drugId => {
+            const e = items[drugId]; const st = initialCountDrugState(e); if (st !== 'counted' && st !== 'none') return;
+            const drug = ctx.findDrug(drugId) || {}; const pack = safePackSize(drug.pack_size); const total = initialCountDrugQty(e);
+            (st === 'counted' ? (e.lots || []).filter(initialCountLotOk) : []).forEach((l, i) => {
+              const lotId = `${hospId}__INIT__${cid}__${drugId}__${i}`.replace(/[\/\s]/g, '_').slice(0, 240); lotCount++;
+              if (existing.has(lotId)) return;
+              const qty = Number(l.qty);
+              groups.push([
+                b => b.set(db.collection('vmi_virtual_lots').doc(lotId), { hospital_id: String(hospId), drug_id: String(drugId), lot_no: safeText(l.lot_no), expiry: safeText(l.expiry), remaining_qty: qty, initial_qty: qty, active: true,
+                  pack_ratio: pack, source_type: 'INITIAL_COUNT', count_id: cid, count_ymd: safeText(countYmd), source_at: ts(), created_at: ts(), manual_adjusted_at: ts(), ...who, manual_adjust_reason: 'นับยาตั้งต้น ' + countYmd, updated_at: ts(), schema_version: APP_SCHEMA_VERSION }),
+                b => b.set(db.collection('vmi_stock_events').doc(`${cid}__NEW__${lotId}`.slice(0, 240)), { hospital_id: String(hospId), drug_id: String(drugId), lot_doc_id: lotId, lot_no: safeText(l.lot_no), expiry: safeText(l.expiry),
+                  event_type: 'MANUAL_ADJUST', qty_delta: qty, before_qty: 0, after_qty: qty, reason: 'นับยาตั้งต้น ' + countYmd, actor_uid: ctx.currentUser.uid, actor_name: safeText(ctx.currentUser.name),
+                  source: 'INITIAL_COUNT', count_id: cid, created_at: ts(), schema_version: APP_SCHEMA_VERSION })
+              ]);
+            });
+            const exId = `${hospId}_${drugId}`;
+            groups.push([exIds.has(exId)
+              ? (b => b.update(db.collection('current_excess').doc(exId), { excess_balance: total, last_updated: ts() }))
+              : (b => b.set(db.collection('current_excess').doc(exId), { hospital_id: String(hospId), drug_id: String(drugId), excess_balance: total, last_updated: ts() }))]);
+            value += (total / pack) * toNonNegativeNumber(drug.price);
+            resultItems.push({ drug_id: String(drugId), name: safeText(drug.drug_name), unit: unitOf(drug), pack_size: pack, price: toNonNegativeNumber(drug.price), type: String(drug.type || '1'), location: safeText(drug.invs_location), old_code: safeText(drug.old_code),
+              system_qty: 0, counted: total, diff: 0, none: st === 'none', lot_count: st === 'counted' ? (e.lots || []).filter(initialCountLotOk).length : 0,
+              lots: st === 'counted' ? (e.lots || []).filter(initialCountLotOk).map(l => ({ lot_no: safeText(l.lot_no), expiry: safeText(l.expiry), qty: Number(l.qty) })) : [] });
+          });
+          // เขียนเป็นชุด (≤ 450 ต่อชุด, ล็อตกับเหตุการณ์อยู่ชุดเดียวกันเสมอ)
+          let batch = db.batch(), n = 0;
+          for (const g of groups) { if (n + g.length > 450) { await batch.commit(); batch = db.batch(); n = 0; } g.forEach(f => f(batch)); n += g.length; }
+          if (n) await batch.commit();
+          const countDocId = `${hospId}-INIT-${cid}`;
+          const cs = await db.collection('vmi_stock_counts').doc(countDocId).get();
+          if (!cs.exists) await db.collection('vmi_stock_counts').doc(countDocId).set({ id: countDocId, kind: 'INITIAL', count_id: cid, hospital_id: String(hospId), hospital_name: hospName, count_date: safeText(countYmd), items: resultItems,
+            item_count: resultItems.length, none_count: resultItems.filter(x => x.none).length, diff_count: 0, no_lot_count: 0, failed: 0, total_value: value,
+            counted_by_uid: ctx.currentUser.uid, counted_by_name: safeText(ctx.currentUser.name), created_at: ts(), updated_at: ts() });
+          await ref.update({ status: 'Completed', completed_at: ts(), completed_by_uid: ctx.currentUser.uid, completed_by_name: safeText(ctx.currentUser.name), count_ymd: safeText(countYmd),
+            summary: { drugs: resultItems.length, none: resultItems.filter(x => x.none).length, lots: lotCount, value: Math.round(value * 100) / 100 }, updated_at: ts() });
+          await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_COMPLETE', 'vmi_initial_counts', String(hospId), { hospital_id: String(hospId), count_id: cid, count_ymd: countYmd, drugs: resultItems.length, lots: lotCount, value: Math.round(value) })).catch(() => {});
+          ctx.showToast(`บันทึกผลนับยาตั้งต้นแล้ว ${resultItems.length} รายการ · ${lotCount} Lot`);
+          await load(); onApplied && onApplied();
+        } catch (e) { ctx.showToast('ยืนยันนับเสร็จไม่สำเร็จ: ' + (e?.message || e) + ' — กดยืนยันอีกครั้งได้ ระบบไม่บันทึกซ้ำ', 'error'); await load(); }
+        finally { setApplying(false); }
+      };
+      const confirmApply = () => {
+        const value = drugIds.reduce((s, id) => { const d = ctx.findDrug(id) || {}; return s + (initialCountDrugQty(entries[id]) / safePackSize(d.pack_size)) * toNonNegativeNumber(d.price); }, 0);
+        ctx.setConfirmDialog({ title: 'ยืนยันนับเสร็จ?', message: `นับแล้ว ${progress.counted} รายการ · ไม่มียา ${progress.none} รายการ · มูลค่าประมาณ ${value.toLocaleString('th-TH', { maximumFractionDigits: 0 })} บาท · วันที่นับ ${formatThaiDate(countYmd)}\nระบบจะปิดล็อตเดิมในคลังยาของฉัน แล้วใช้ยอดที่นับเป็นยอดตั้งต้น (เครดิต) ของทุกรายการ`,
+          icon: 'fa-clipboard-check', iconColor: 'text-emerald-600', confirmBtnClass: 'bg-emerald-600 hover:bg-emerald-700', confirmText: 'ยืนยันนับเสร็จ', onConfirm: applyCount });
+      };
+      // แอดมิน: เปิดกลับให้แก้ (count_id ใหม่ — ยืนยันใหม่จะปิดล็อตตั้งต้นเดิมแล้วสร้างใหม่) · ยกเว้น
+      const reopen = () => ctx.setConfirmDialog({ title: 'เปิดผลนับกลับมาแก้?', message: 'รายการที่นับไว้ยังอยู่ แก้แล้วกด "ยืนยันนับเสร็จ" อีกครั้ง ระบบจะแทนล็อตตั้งต้นเดิมด้วยผลใหม่', icon: 'fa-rotate-left', iconColor: 'text-amber-600', confirmBtnClass: 'bg-amber-600 hover:bg-amber-700', confirmText: 'เปิดกลับ',
+        onConfirm: async () => { try { await ref.update({ status: 'InProgress', count_id: 'INIT' + Date.now(), reopened_at: ts(), reopened_by_name: safeText(ctx.currentUser.name), updated_at: ts() });
+          await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_REOPEN', 'vmi_initial_counts', String(hospId), { hospital_id: String(hospId), prev_count_id: safeText(doc?.count_id) })).catch(() => {}); await load(); }
+          catch (e) { ctx.showToast(e?.message || String(e), 'error'); } } });
+      const toggleExempt = async () => { try { await ref.set({ hospital_id: String(hospId), hospital_name: hospName, exempt: !doc?.exempt, exempt_by_name: safeText(ctx.currentUser.name), exempt_at: ts(), updated_at: ts() }, { merge: true });
+        await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_EXEMPT', 'vmi_initial_counts', String(hospId), { hospital_id: String(hospId), exempt: !doc?.exempt })).catch(() => {}); await load(); } catch (e) { ctx.showToast(e?.message || String(e), 'error'); } };
+
+      const daysTo = (e) => { if (!/^\d{8}$/.test(String(e || ''))) return null; const d = new Date(+e.slice(0, 4), +e.slice(4, 6) - 1, +e.slice(6, 8)); const t = new Date(); t.setHours(0, 0, 0, 0); return Math.round((d - t) / 86400000); };
+      const expChip = (e) => { const d = daysTo(e); if (d === null) return null; const cls = d < 0 ? 'bg-red-600 text-white' : d <= 30 ? 'bg-red-100 text-red-700' : d <= 90 ? 'bg-orange-100 text-orange-700' : d <= 180 ? 'bg-amber-100 text-amber-700' : 'bg-emerald-50 text-emerald-700';
+        return <span className={`text-[11px] font-black px-2 py-0.5 rounded-full whitespace-nowrap ${cls}`}>{d < 0 ? `หมดอายุ ${-d} วัน` : `EXP อีก ${d} วัน`}</span>; };
+      const STATE_UI = { todo: ['ยังไม่นับ', 'bg-slate-100 text-slate-500 border-slate-200'], incomplete: ['กรอกไม่ครบ', 'bg-orange-100 text-orange-700 border-orange-300'], counted: ['นับแล้ว', 'bg-emerald-100 text-emerald-700 border-emerald-300'], none: ['ไม่มียา', 'bg-slate-700 text-white border-slate-700'] };
+      const typesSource = ctx.appDb.drugTypes || DEFAULT_DRUG_TYPES;
+      const visible = rows.filter(r => {
+        const st = initialCountDrugState(entries[r.id]);
+        if (filter === 'todo' && !(st === 'todo' || st === 'incomplete' || keepIds.has(r.id))) return false;
+        if (filter === 'done' && !(st === 'counted' || st === 'none')) return false;
+        const qq = q.trim().toLowerCase(); return !qq || `${r.name} ${r.id} ${r.code} ${r.loc}`.toLowerCase().includes(qq);
+      });
+      const addCandidates = addQ.trim().length >= 2 ? (ctx.appDb.drugs || []).filter(d => !isDrugDiscontinued(d) && !drugIds.includes(String(d.drug_id)) && `${d.drug_name} ${d.drug_id} ${d.old_code || ''}`.toLowerCase().includes(addQ.trim().toLowerCase())).slice(0, 8) : [];
+
+      if (doc === undefined) return <div className="p-8 text-center text-slate-400"><i className="fa-solid fa-spinner fa-spin mr-2"></i>กำลังโหลด...</div>;
+      const pct = progress.total ? Math.round(progress.done * 100 / progress.total) : 0;
+      return (
+        <div id="init-count" className="space-y-4">
+          {!started && !completed && (
+            <div className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-6 text-center">
+              <div className="text-2xl font-black text-amber-900">นับยาตั้งต้น (Initial stock)</div>
+              <p className="text-amber-800 mt-2">นับยาจริงบนชั้นทุกรายการ รวมวัคซีน ({drugIds.length} รายการ) ใส่ Lot · วันหมดอายุ · จำนวน (หน่วยย่อยที่สุด) — ต้องนับเสร็จก่อนเบิกรอบ 4/2570</p>
+              {doc?.exempt && <p className="mt-2 text-sm font-bold text-indigo-700">แอดมินยกเว้นให้เบิกได้โดยยังไม่นับ</p>}
+              <button id="init-count-start" onClick={startCount} className="mt-5 px-8 py-4 rounded-2xl bg-amber-500 hover:bg-amber-600 text-white text-xl font-black shadow-lg"><i className="fa-solid fa-rotate mr-2"></i>เริ่มนับยาใหม่ครั้งแรก</button>
+              {isAdmin && <div className="mt-4"><button id="init-count-exempt" onClick={toggleExempt} className="text-xs font-bold text-indigo-700 underline">{doc?.exempt ? 'ยกเลิกการยกเว้น' : 'ยกเว้น รพ.สต. นี้ (เบิกได้โดยยังไม่นับ)'}</button></div>}
+            </div>
+          )}
+          {completed && (
+            <div id="init-count-done" className="rounded-2xl border-2 border-emerald-300 bg-emerald-50 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="text-emerald-900"><div className="text-lg font-black"><i className="fa-solid fa-circle-check mr-2"></i>นับยาตั้งต้นเสร็จแล้ว — วันที่นับ {formatThaiDate(doc.count_ymd)}</div>
+                <div className="text-sm">{doc.summary ? `${doc.summary.drugs} รายการ · ${doc.summary.lots} Lot · ไม่มียา ${doc.summary.none} รายการ · มูลค่า ≈ ${toNonNegativeNumber(doc.summary.value).toLocaleString('th-TH', { maximumFractionDigits: 0 })} บาท` : ''} · โดย {safeText(doc.completed_by_name)}</div></div>
+              {isAdmin && <button id="init-count-reopen" onClick={reopen} className="px-4 py-2 rounded-xl bg-amber-500 text-white font-bold"><i className="fa-solid fa-rotate-left mr-1"></i>เปิดกลับให้แก้</button>}
+            </div>
+          )}
+          {started && (<>
+            <div className="sticky top-0 z-20 rounded-2xl border border-slate-200 bg-white/95 backdrop-blur p-3 shadow-sm space-y-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex-1 min-w-[220px]">
+                  <div className="flex justify-between text-sm font-black"><span id="init-count-progress">นับแล้ว {progress.done}/{progress.total} รายการ</span><span className="text-slate-500">{pct}%</span></div>
+                  <div className="h-3 rounded-full bg-slate-100 overflow-hidden mt-1"><div className="h-full bg-emerald-500 transition-all" style={{ width: pct + '%' }}></div></div>
+                  <div className="text-[11px] text-slate-500 mt-1">นับแล้ว {progress.counted} · ไม่มียา {progress.none} · <b className="text-orange-600">กรอกไม่ครบ {progress.incomplete}</b> · <b className="text-slate-700">ยังไม่นับ {progress.todo}</b></div>
+                </div>
+                <label className="text-xs font-bold text-slate-600">วันที่นับ<input id="init-count-ymd" type="date" value={countYmd} onChange={e => setCountYmd(e.target.value)} disabled={!canEdit} className="ml-2 border rounded-lg px-2 py-1 text-sm" /></label>
+                <button id="init-count-apply" onClick={confirmApply} disabled={!progress.complete || applying || !countYmd} className="px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black disabled:opacity-40 disabled:cursor-not-allowed">
+                  {applying ? <><i className="fa-solid fa-spinner fa-spin mr-1"></i>กำลังบันทึก...</> : <><i className="fa-solid fa-clipboard-check mr-1"></i>ยืนยันนับเสร็จ</>}</button>
+              </div>
+              {!progress.complete && <div className="text-[11px] text-slate-500">ปุ่ม "ยืนยันนับเสร็จ" จะกดได้เมื่อทุกรายการเป็น <b className="text-emerald-700">นับแล้ว</b> หรือ <b>ไม่มียา</b> (ยาที่หมด/ไม่มี ให้กดปุ่ม "ไม่มียานี้")</div>}
+              {status === 'Applying' && <div className="text-xs font-bold text-red-600">การบันทึกผลนับครั้งก่อนยังไม่เสร็จ — กด "ยืนยันนับเสร็จ" อีกครั้ง (ระบบไม่บันทึกซ้ำ)</div>}
+              <div className="flex flex-wrap gap-2 items-center">
+                {[['todo', `ยังไม่นับ/ไม่ครบ (${progress.todo + progress.incomplete})`], ['done', `นับแล้ว (${progress.done})`], ['all', `ทั้งหมด (${progress.total})`]].map(([k, l]) =>
+                  <button key={k} id={'init-filter-' + k} onClick={() => { setFilter(k); setKeepIds(new Set()); }} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${filter === k ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600'}`}>{l}</button>)}
+                <input value={q} onChange={e => setQ(e.target.value)} placeholder="ค้นหาชื่อยา / รหัส / ตำแหน่ง" className="flex-1 min-w-[160px] border rounded-lg px-3 py-1.5 text-sm" />
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {visible.length === 0 && <div className="p-6 text-center text-slate-400 rounded-xl border border-dashed">{filter === 'todo' ? 'นับครบทุกรายการแล้ว 🎉 กด "ยืนยันนับเสร็จ" ด้านบน' : 'ไม่พบรายการ'}</div>}
+              {visible.map((r, i) => {
+                const e = entries[r.id]; const st = initialCountDrugState(e); const lots = lotsForView(r.id); const total = initialCountDrugQty(e);
+                const opts = lotOptions.get(r.id) || []; const ss = saveState[r.id];
+                const prevType = i > 0 ? visible[i - 1].type : null;
+                return (<React.Fragment key={r.id}>
+                  {prevType !== r.type && <div className="pt-2 text-sm font-black text-slate-500">{typesSource[r.type] || ('หมวด ' + r.type)}</div>}
+                  <div id={'ic-row-' + r.id} data-state={st} className={`rounded-2xl border-2 p-3 bg-white ${st === 'counted' ? 'border-emerald-200' : st === 'none' ? 'border-slate-300 bg-slate-50' : st === 'incomplete' ? 'border-orange-300' : 'border-slate-200'}`}>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-black text-slate-800 text-base">{r.name}{r.type === '6' && <span className="ml-2 text-[10px] font-black text-violet-700 bg-violet-100 rounded px-1.5 py-0.5">วัคซีน</span>}{e?.added && <span className="ml-2 text-[10px] font-black text-sky-700 bg-sky-100 rounded px-1.5 py-0.5">เพิ่มเอง</span>}</div>
+                        <div className="text-[11px] text-slate-500">รหัส {r.code}{r.loc ? ` · ตำแหน่ง ${r.loc}` : ''} · บรรจุ {r.pack > 1 ? `${r.pack} ${r.unit}/แพ็ค` : `หน่วยละ 1 ${r.unit}`}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {total > 0 && <span className="text-sm font-black text-blue-700">รวม {formatQty(total, r.pack)} <span className="text-[11px] text-slate-500">({total.toLocaleString('th-TH')} {r.unit})</span></span>}
+                        <span className={`text-xs font-black px-2 py-1 rounded-full border ${STATE_UI[st][1]}`}>{STATE_UI[st][0]}</span>
+                        <span className="text-[10px] w-14 text-right text-slate-400">{ss === 'saving' || ss === 'dirty' ? 'กำลังบันทึก' : ss === 'saved' ? '✓ บันทึกแล้ว' : ss === 'error' ? <b className="text-red-600">บันทึกไม่สำเร็จ</b> : ''}</span>
+                      </div>
+                    </div>
+                    {st !== 'none' && <div className="mt-2 space-y-2">
+                      <datalist id={'ic-dl-' + r.id}>{opts.map(o => <option key={o.lot_no + o.expiry} value={o.lot_no}>{`EXP ${formatExpYmd(o.expiry) || '-'} · ${o.note}`}</option>)}</datalist>
+                      {lots.map((l, idx) => (
+                        <div key={idx} className="ic-lot grid grid-cols-12 gap-2 items-center">
+                          <input className="ic-lot-no col-span-12 sm:col-span-3 border rounded-lg px-3 py-2 text-sm" list={'ic-dl-' + r.id} value={safeText(l.lot_no)} onChange={ev => editLot(r.id, idx, 'lot_no', ev.target.value)} placeholder={opts.length ? `Lot (เลือก ${opts.length} หรือพิมพ์)` : 'Lot (ไม่บังคับ)'} disabled={!canEdit} />
+                          <div className="col-span-6 sm:col-span-3"><input className={`ic-exp w-full border rounded-lg px-3 py-2 text-sm ${l.exp_text && !l.expiry ? 'border-red-400 bg-red-50' : ''}`} value={safeText(l.exp_text)} onChange={ev => editLot(r.id, idx, 'exp', ev.target.value)} placeholder="EXP* เช่น 31/12/2027 หรือ 12/27" disabled={!canEdit} />
+                            {l.exp_text && !l.expiry && <div className="text-[10px] text-red-600 font-bold">อ่านวันที่ไม่ได้</div>}</div>
+                          <div className="col-span-6 sm:col-span-3 flex items-center gap-1"><input className="ic-qty w-full border-2 border-blue-200 rounded-lg px-3 py-2 text-base font-black text-blue-800 text-right" type="number" min="0" inputMode="numeric" value={l.qty === '' || l.qty === undefined ? '' : l.qty} onChange={ev => editLot(r.id, idx, 'qty', ev.target.value)} placeholder="0" disabled={!canEdit} />
+                            <span className="text-xs font-black text-blue-700 whitespace-nowrap">{r.unit}</span></div>
+                          <div className="col-span-12 sm:col-span-3 flex items-center gap-2 justify-end">{expChip(l.expiry)}{Number(l.qty) > 0 && r.pack > 1 && <span className="text-[11px] text-slate-500">= {formatQty(Number(l.qty), r.pack)}</span>}
+                            {canEdit && (lots.length > 1 || (e && (e.lots || []).length)) && <button className="ic-lot-del w-8 h-8 rounded-lg text-red-500 hover:bg-red-50" title="ลบ Lot นี้" onClick={() => removeLot(r.id, idx)}><i className="fa-solid fa-xmark"></i></button>}</div>
+                        </div>))}
+                      <div className="text-[11px] font-bold text-blue-700">จำนวน = นับเป็น <u>หน่วยย่อยที่สุด</u> ({r.unit}) เช่น 435 {r.unit} — ไม่ใช่จำนวนกล่อง/แผง</div>
+                    </div>}
+                    {canEdit && <div className="mt-2 flex flex-wrap gap-2">
+                      {st !== 'none' && <button className="ic-add-lot px-3 py-1.5 rounded-lg bg-sky-50 text-sky-700 border border-sky-200 text-xs font-bold" onClick={() => addLot(r.id)}><i className="fa-solid fa-plus mr-1"></i>เพิ่ม Lot</button>}
+                      <button className={`ic-none px-3 py-1.5 rounded-lg text-xs font-bold border ${st === 'none' ? 'bg-slate-700 text-white border-slate-700' : 'bg-white text-slate-600 border-slate-300'}`} onClick={() => markNone(r.id)}>{st === 'none' ? <><i className="fa-solid fa-rotate-left mr-1"></i>ยกเลิก "ไม่มียา"</> : <><i className="fa-solid fa-ban mr-1"></i>ไม่มียานี้ (ยืนยัน)</>}</button>
+                      {e?.added && <button className="px-3 py-1.5 rounded-lg text-xs font-bold text-red-600" onClick={() => removeAdded(r.id)}>ลบรายการที่เพิ่มเอง</button>}
+                    </div>}
+                  </div>
+                </React.Fragment>);
+              })}
+            </div>
+
+            {canEdit && <div className="rounded-2xl border border-dashed border-slate-300 p-3">
+              <div className="text-sm font-black text-slate-700 mb-2"><i className="fa-solid fa-plus mr-1"></i>มียาบนชั้นที่ไม่อยู่ในรายการ? พิมพ์ชื่อเพื่อเพิ่ม</div>
+              <input id="init-count-add" value={addQ} onChange={e => setAddQ(e.target.value)} placeholder="พิมพ์ชื่อยา / รหัส อย่างน้อย 2 ตัวอักษร" className="w-full border rounded-lg px-3 py-2 text-sm" />
+              {addCandidates.length > 0 && <div className="mt-2 divide-y rounded-lg border">{addCandidates.map(d => <button key={d.drug_id} className="init-add-opt w-full text-left px-3 py-2 text-sm hover:bg-emerald-50" onClick={() => addDrug(String(d.drug_id))}><b>{d.drug_name}</b> <span className="text-slate-400 text-xs">{drugCodeLabel(d.drug_id, d.old_code)}</span></button>)}</div>}
+            </div>}
+          </>)}
+        </div>
+      );
+    };
+
     const MyStockView = ({ ctx }) => {
       const isAdmin = normalizeUserRole(ctx.currentUser?.role) === 'admin';
-      const [adminHospId, setAdminHospId] = useState('');
+      const [adminHospId, setAdminHospId] = useState(() => { try { const h = sessionStorage.getItem('rxfill_open_stock_hosp'); if (h) { sessionStorage.removeItem('rxfill_open_stock_hosp'); return h; } } catch (e) {} return ''; });
       const hospId = isAdmin ? safeText(adminHospId) : safeText(ctx.currentUser?.hospital_id);
       const [searchTerm, setSearchTerm] = useState('');
       const [stockTab, setStockTab] = useState(() => { try { const t = localStorage.getItem('rxfill_stock_tab'); if (t) { localStorage.removeItem('rxfill_stock_tab'); return t; } } catch (e) { /* storage blocked */ } return 'current'; });
       const [virtualLots, setVirtualLots] = useState([]);
       const [stockMeta, setStockMeta] = useState(null);
+      const [initDoc, setInitDoc] = useState(undefined); // v6.39 นับยาตั้งต้น
+      const initAutoTab = useRef(false);
+      useEffect(() => { if (initDoc === undefined || initAutoTab.current) return; initAutoTab.current = true; if (initDoc === null || !initialCountDone(initDoc)) { if (stockTab === 'current') setStockTab('init'); } }, [initDoc]);
       const [stockEvents, setStockEvents] = useState([]);
       const [eventLimit, setEventLimit] = useState(30);
       const [loadingEvents, setLoadingEvents] = useState(false);
@@ -2810,6 +3164,7 @@ const ReturnDrugView = ({ ctx }) => {
           const [lotSnap, metaSnap, eventSnap] = await Promise.all(requests);
           setVirtualLots(lotSnap.docs.map(d=>({id:d.id,...d.data()})));
           setStockMeta(metaSnap.exists?{id:metaSnap.id,...metaSnap.data()}:null);
+          db.collection('vmi_initial_counts').doc(hospId).get().then(s=>setInitDoc(s.exists?{id:s.id,...s.data()}:null)).catch(()=>setInitDoc(null));
           setStockEvents(rowsFromEventSnap(eventSnap));
         } catch(e) {
           console.error('[VIRTUAL STOCK] load failed',e);
@@ -3041,8 +3396,9 @@ const ReturnDrugView = ({ ctx }) => {
       };
 
       // v6.9 โหมดตาราง: แก้ Lot / EXP / คงเหลือ ให้ตรงของจริง
-      const [viewMode, setViewMode] = useState(() => { try { return localStorage.getItem('rxfill_stock_view') === 'table' ? 'table' : 'shelf'; } catch (e) { return 'shelf'; } });
-      const chooseViewMode = (m) => { setViewMode(m); try { localStorage.setItem('rxfill_stock_view', m); } catch (e) {} };
+      // v6.39 ค่าเริ่มต้น = โหมดตาราง (คีย์ใหม่ rxfill_stock_view2 — ทุกเครื่องเริ่มที่ตาราง เลือก Virtual Shelf แล้วจำไว้)
+      const [viewMode, setViewMode] = useState(() => { try { return localStorage.getItem('rxfill_stock_view2') === 'shelf' ? 'shelf' : 'table'; } catch (e) { return 'table'; } });
+      const chooseViewMode = (m) => { setViewMode(m); try { localStorage.setItem('rxfill_stock_view2', m); } catch (e) {} };
       const [tableFilter, setTableFilter] = useState('all'); // all | expired | le180
       const [tableSort, setTableSort] = useState('location'); // location | expiry
       const [rowEdits, setRowEdits] = useState({});
@@ -3327,6 +3683,7 @@ const ReturnDrugView = ({ ctx }) => {
             <div className="flex gap-2">
               <button onClick={()=>setStockTab('current')} className={`px-3 py-1.5 rounded-lg text-[11px] font-bold ${stockTab==='current'?'bg-emerald-600 text-white shadow':'bg-slate-100 text-slate-600'}`}><i className="fa-solid fa-layer-group mr-1"></i>ยาคงเหลือ</button>
               <button onClick={()=>setStockTab('history')} className={`px-3 py-1.5 rounded-lg text-[11px] font-bold ${stockTab==='history'?'bg-emerald-600 text-white shadow':'bg-slate-100 text-slate-600'}`}><i className="fa-solid fa-clock-rotate-left mr-1"></i>ประวัติ ({stockEvents.length})</button>
+              <button id="stock-tab-init" onClick={()=>setStockTab('init')} className={`px-3 py-1.5 rounded-lg text-[11px] font-black ${stockTab==='init'?'bg-amber-500 text-white shadow':initDoc&&initDoc.status==='Completed'?'bg-slate-100 text-slate-600':'bg-amber-100 text-amber-800 border border-amber-300'}`}><i className="fa-solid fa-clipboard-list mr-1"></i>นับยาตั้งต้น{initDoc&&initDoc.status==='Completed'?' ✓':''}</button>
               <button id="stock-tab-count" onClick={()=>setStockTab('count')} className={`px-3 py-1.5 rounded-lg text-[11px] font-bold ${stockTab==='count'?'bg-emerald-600 text-white shadow':'bg-slate-100 text-slate-600'}`}><i className="fa-solid fa-clipboard-check mr-1"></i>ตรวจนับ</button>
             </div>
             <div className="relative flex-1"><i className="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-slate-400"></i><input value={searchTerm} onChange={e=>setSearchTerm(e.target.value)} placeholder="ค้นหาชื่อยา / รหัส / Lot / EXP" className="w-full bg-white text-slate-700 pl-9 pr-3 py-2 border border-slate-200 rounded-lg text-[11px] outline-none focus:border-emerald-500" /></div>
@@ -3352,7 +3709,7 @@ const ReturnDrugView = ({ ctx }) => {
               <span className="text-slate-400">· ยอดที่ไม่ใช่ "นับจริง" เป็นค่าประมาณ — ตรวจนับได้ที่แท็บ "ตรวจนับ"</span>
             </div>; })()}
 
-          {stockTab==='count' ? (
+          {stockTab==='init' ? (hospId ? <InitialCountView key={hospId} ctx={ctx} hospId={hospId} isAdmin={isAdmin} virtualLots={virtualLots} onApplied={async()=>{ await loadVirtualStock(); try { if (ctx.refreshData) await ctx.refreshData(ctx.currentUser, isAdmin?{hospitalId:hospId}:undefined); } catch(e){} }} /> : null) : stockTab==='count' ? (
             <div className="space-y-4" id="stock-count-view">
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="text-sm text-emerald-900"><b>ขั้นตอน:</b> 1) พิมพ์ใบตรวจนับ → 2) นับยาจริงบนชั้นแล้วเขียนในกระดาษ → 3) คีย์ยอดที่นับได้ในตารางด้านล่าง (เฉพาะรายการที่นับ) → 4) กดบันทึก — ระบบปรับยอดในคลังให้เท่าของจริง (ขาด = หัก Lot หมดอายุก่อน · เกิน = เพิ่มที่ Lot ใหม่สุด)</div>
@@ -3743,6 +4100,51 @@ const CreateReqView = ({ ctx, round = null }) => {
         if (!items.some(it => Math.abs(emQtyOf(it.drugId) - emergencyStockQty(it)) > 1e-9)) return;
         setItems(prev => prev.map(it => Math.abs(emQtyOf(it.drugId) - emergencyStockQty(it)) > 1e-9 ? recalcWorkingItem(it, { emergencyQty: emQtyOf(it.drugId) }) : it));
       }, [emergencyByDrug, items]);
+      // v6.39 ยาในใบ ฉ ที่ยังไม่อยู่ในรายการประจำ รพ.สต. → เพิ่มเป็นรายการใหม่ (คิดมูลค่า/ส่ง INVS ตามยอดใบ ฉ)
+      useEffect(() => {
+        const have = new Set(items.map(it => String(it.drugId)));
+        const missing = [...emergencyByDrug.keys()].filter(id => !have.has(id) && ctx.findDrug(id) && !isDrugDiscontinued(ctx.findDrug(id)));
+        if (!missing.length) return;
+        setItems(prev => {
+          const ids = new Set(prev.map(it => String(it.drugId)));
+          const add = missing.filter(id => !ids.has(id)).map(id => {
+            const drug = ctx.findDrug(id); const bal = ctx.findBalance(hospId, id); const prevExcess = bal ? toSafeNumber(bal.excess_balance) : 0;
+            return recalcWorkingItem({ drugId: String(id), name: drug.drug_name, unit: ctx.findUnitName(drug), ...drugSnapshot(drug),
+              pastHistory: buildPastHistory(ctx.findHist, hospId, id, currentMonth, currentYear, 5), prevExcess, usage: 0, isSpecial: false, isNewDrug: true, isUnlocked: true,
+              manualAdded: false, usageSource: 'none', importedUsageQty: 0, rawImportedUsageQty: 0, sourceRawNames: [], sourceImports: [], actualStock: null, actualStockTouched: false, emergencyOnlyAdded: true },
+              { usage: 0, emergencyQty: emQtyOf(id), manualQtyOverride: false });
+          });
+          return add.length ? [...prev, ...add].sort(sortDrugs) : prev;
+        });
+      }, [emergencyByDrug, items]);
+
+      // v6.39 นับยาตั้งต้น: รพ.สต. ต้องนับเสร็จก่อนเบิกรอบ 4/2570 · นับหลังสิ้นช่วงยอดใช้ = ใช้ยอดนับเป็น "คงเหลือจริง" (ไม่หักยอดใช้ซ้ำ)
+      const [initCount, setInitCount] = useState(undefined);
+      useEffect(() => {
+        if (!hospId) return;
+        let on = true;
+        db.collection('vmi_initial_counts').doc(String(hospId)).get().then(s => { if (on) setInitCount(s.exists ? { id: s.id, ...s.data() } : null); }).catch(e => { console.warn('[initial count]', e?.message || e); if (on) setInitCount(null); });
+        return () => { on = false; };
+      }, [hospId]);
+      const initCountBase = initialCountCoversUsage(initCount, currentMonth, currentYear);
+      const initCountBlocked = !isAdmin && initCount !== undefined && !initialCountDone(initCount) && initialCountRequiredFor(currentMonth, currentYear)
+        && (!editingReq || ['Draft', 'Pending', 'Rejected'].includes(editingReq.status));
+      const emAfterCountQtyOf = (id) => {
+        const ymd = safeText(initCount?.count_ymd); let s = 0;
+        emergencyDocs.forEach(d => { if (safeText(d.form_date) > ymd) (d.items || []).forEach(it => { if (String(it.drugId) === String(id) && String(it.type) !== '6') s += toNonNegativeNumber(it.qty); }); });
+        return s;
+      };
+      useEffect(() => {
+        if (!initCountBase) return;
+        const map = initCount.items || {};
+        const want = (it) => { const e = map[String(it.drugId)]; const st = initialCountDrugState(e); return (st === 'counted' || st === 'none') ? initialCountDrugQty(e) + emAfterCountQtyOf(it.drugId) : null; };
+        if (!items.some(it => !it.actualStockTouched && want(it) !== null)) return;
+        setItems(prev => prev.map(it => {
+          if (it.actualStockTouched) return it;
+          const q = want(it); if (q === null) return it;
+          return { ...recalcWorkingItem(it, { actualStock: q, actualStockTouched: true }), actualStockFromInitial: true, initialCountYmd: safeText(initCount.count_ymd) };
+        }));
+      }, [initCountBase, initCount, items, emergencyDocs]);
 
       const scrollToDrugRow = (drugId) => {
         if (!drugId) return;
@@ -4166,6 +4568,8 @@ const CreateReqView = ({ ctx, round = null }) => {
           out.rb301_anomaly = { all_zero: !!an.allZero, items: (an.items || []).slice(0, 50).map(x => ({ drugId: x.drugId, name: x.name, usage: x.usage, median: x.median, kind: x.kind })), reason: safeText(an.reason).slice(0, 500), signature: an.signature, confirmed_at: new Date().toISOString(), confirmed_by_name: safeText(ctx.currentUser?.name) };
           if (!(current && current.rb301_review === 'approved' && current.rb301_anomaly && current.rb301_anomaly.signature === an.signature)) out.rb301_review = 'pending';
         } else if (current && current.rb301_anomaly) out.rb301_anomaly = null;
+        // v6.39 ใบแรกหลังนับยาตั้งต้น: คงเหลือจริง = ยอดนับ (ไม่หักยอดใช้ซ้ำ · ไม่ตัดยอดใช้ออกจากล็อต)
+        if (initCountBase) out.initial_count_base = { count_id: safeText(initCount.count_id), count_ymd: safeText(initCount.count_ymd) };
         return out;
       };
       const executeSubmit = async (saveStatus = 'Pending', navigateAfter = true) => {
@@ -4194,7 +4598,9 @@ const CreateReqView = ({ ctx, round = null }) => {
                 systemStock: toSafeNumber(item.systemStock), actualStock: item.actualStockTouched ? toNonNegativeNumber(item.actualStock) : null, actualStockTouched: !!item.actualStockTouched,
                 systemSuggestedQty: toNonNegativeNumber(item.systemSuggestedQty), currentSuggestedQty: toNonNegativeNumber(item.currentSuggestedQty ?? item.systemSuggestedQty), finalRequestedQty: toNonNegativeNumber(item.finalRequestedQty ?? item.dispenseQty), manualQtyOverride: !!item.manualQtyOverride,
                 maximumApplied: !!item.maximumApplied, maximumBeforeQty: toNonNegativeNumber(item.maximumBeforeQty),
-                ...(toNonNegativeNumber(item.ncdsOutreachQty) > 0 ? { ncdsOutreachQty: toNonNegativeNumber(item.ncdsOutreachQty), ncdsOutreachDates: Array.isArray(item.ncdsOutreachDates) ? item.ncdsOutreachDates.map(String) : [], ncdsOutreachPatients: toNonNegativeNumber(item.ncdsOutreachPatients) } : {})
+                ...(toNonNegativeNumber(item.ncdsOutreachQty) > 0 ? { ncdsOutreachQty: toNonNegativeNumber(item.ncdsOutreachQty), ncdsOutreachDates: Array.isArray(item.ncdsOutreachDates) ? item.ncdsOutreachDates.map(String) : [], ncdsOutreachPatients: toNonNegativeNumber(item.ncdsOutreachPatients) } : {}),
+                ...(item.actualStockFromInitial && item.actualStockTouched ? { actualStockFromInitial: true, initialCountYmd: safeText(item.initialCountYmd) } : {}),
+                ...(item.emergencyOnlyAdded ? { emergencyOnlyAdded: true } : {})
               };
               // v6.33 ใบ ฉ อยู่ที่ รพ.สต. แล้ว → นับเข้ายอดเหลือระบบ/เครดิตใหม่ (emergencyInStock)
               const emq0 = emQtyOf(item.drugId);
@@ -4216,7 +4622,7 @@ const CreateReqView = ({ ctx, round = null }) => {
                 const ov = overStateOf({ ...item, ...locked, over_reason: item.over_reason, over_reason_note: item.over_reason_note, over_reason_auto: item.over_reason_auto });
                 if (ov) { locked.over_reason = safeText(ov.reason); locked.over_reason_note = safeText(ov.note).slice(0, 200); locked.over_reason_auto = !!ov.auto; }
               }
-              if (locked.actualStockTouched) locked.actualStockCountedYmd = safeText(stockCountYmd);
+              if (locked.actualStockTouched) locked.actualStockCountedYmd = safeText(locked.actualStockFromInitial ? locked.initialCountYmd : stockCountYmd);
               return locked;
            }).filter(item => item.drugId);
 
@@ -4405,7 +4811,7 @@ savedNewIdRef.current = newId;
            }
            // v6.11 ส่งใบ รบ.301 = ตัดยอดใช้ผู้ป่วยออกจากคลังยาของฉันพร้อมกัน แล้วชวนตรวจนับก่อนรับยา
            let usageCut = null;
-           if (saveStatus === 'Pending') {
+           if (saveStatus === 'Pending' && !initCountBase) {
              try { usageCut = await applyUsageCutToVirtualStock(ctx, hospId, savedReqId, sanitizedItems, resolvedRequisitionNo); }
              catch (e) { console.warn('[usage cut]', e?.message || e); }
            }
@@ -4666,9 +5072,22 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
 
       const unmatchedCount = importData.items.filter(i => (showZeroImport || i.usage > 0) && !i.mappedDrugId).length;
 
+      if (initCountBlocked) return (
+        <div id="init-count-block" className="animate-fade-in max-w-2xl mx-auto mt-10 bg-white rounded-3xl shadow-lg border-2 border-amber-300 p-8 text-center">
+          <div className="w-16 h-16 mx-auto rounded-2xl bg-amber-100 text-amber-600 flex items-center justify-center text-3xl mb-4"><i className="fa-solid fa-clipboard-list"></i></div>
+          <h2 className="text-2xl font-black text-slate-800">ต้องนับยาตั้งต้นให้เสร็จก่อนเบิก</h2>
+          <p className="text-slate-600 mt-2">ตั้งแต่รอบ 4/2570 ระบบใช้ยอดที่นับได้จริงเป็นยอดตั้งต้นของคลังยา กรุณานับยาทุกรายการ (รวมวัคซีน) ในเมนู <b>ชั้นยาของฉัน</b> แล้วกด "ยืนยันนับเสร็จ" จึงจะเบิกรอบนี้ได้</p>
+          {initCount && initCount.status && <p className="text-sm text-amber-700 font-bold mt-3">สถานะ: {initCount.status === 'Applying' ? 'กำลังบันทึกผลนับ (ยังไม่เสร็จ) — เปิดหน้านับแล้วกดยืนยันอีกครั้ง' : 'นับไปแล้วบางส่วน'}</p>}
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
+            <button id="init-count-go" onClick={() => { try { localStorage.setItem('rxfill_stock_tab', 'init'); } catch (e) {} ctx.setCurrentView('my_stock'); }} className="px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-lg shadow"><i className="fa-solid fa-clipboard-check mr-2"></i>ไปนับยาตั้งต้น</button>
+            <button onClick={() => ctx.setCurrentView('dashboard')} className="px-6 py-3 rounded-xl bg-slate-100 text-slate-600 font-bold">กลับหน้าหลัก</button>
+          </div>
+        </div>
+      );
       return (
         <div className="animate-fade-in relative w-full print-safe-wrapper">
           {isProcessing && <FullScreenSpinner />}
+          {initCountBase && <div id="init-count-base-note" className="mb-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-sm text-emerald-800 font-bold no-print"><i className="fa-solid fa-clipboard-check mr-2"></i>ใช้ยอดนับยาตั้งต้นวันที่ {formatThaiDate(initCount.count_ymd)} เป็น "คงเหลือจริง" ของรอบนี้ (นับหลังสิ้นช่วงยอดใช้ รบ.301 จึงไม่หักยอดใช้ซ้ำ) · ใบ ฉ ที่ออกหลังวันนับรวมเข้าให้แล้ว · แก้ยอดรายการได้ตามปกติ</div>}
 
           {/* Toolbar เล็ก ๆ — หน้าหลักยังคงเป็นกระดาษ */}
           <div className="no-print bg-white border border-slate-200 rounded-xl shadow-sm p-3 mb-4 flex flex-wrap items-center gap-2">
@@ -12623,6 +13042,37 @@ const AdminConfigView = ({ ctx }) => {
     const COUNT_HIGH_VALUE = 1000; // บาท — มูลค่าส่วนต่างรวม (ค่าสัมบูรณ์) ที่ถือว่าสูง
     const COUNT_HIGH_PCT = 20;     // % รายการที่นับไม่ตรงระบบ
     const countDiffValue = (c) => (c.items || []).reduce((s, x) => s + Math.abs(toSafeNumber(x.diff)) / safePackSize(x.pack_size) * toNonNegativeNumber(x.price), 0);
+    // v6.39 แอดมิน: ติดตามการนับยาตั้งต้นทุก รพ.สต. · เปิดหน้านับแทน · ยกเว้น
+    const InitialCountAdminBox = ({ ctx }) => {
+      const [docs, setDocs] = useState(null);
+      const load = async () => { try { const sn = await db.collection('vmi_initial_counts').get(); setDocs(new Map(sn.docs.map(d => [d.id, { id: d.id, ...d.data() }]))); } catch (e) { setDocs(new Map()); ctx.showToast('โหลดสถานะนับยาตั้งต้นไม่สำเร็จ: ' + (e?.message || e), 'error'); } };
+      useEffect(() => { load(); }, []);
+      const open = (hid) => { try { sessionStorage.setItem('rxfill_open_stock_hosp', String(hid)); localStorage.setItem('rxfill_stock_tab', 'init'); } catch (e) {} ctx.setCurrentView('my_stock'); };
+      const exempt = async (h, d) => { try { await db.collection('vmi_initial_counts').doc(String(h.hospital_id)).set({ hospital_id: String(h.hospital_id), hospital_name: safeText(h.hospital_name), exempt: !d?.exempt, exempt_by_name: safeText(ctx.currentUser.name), exempt_at: firebase.firestore.FieldValue.serverTimestamp(), updated_at: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_EXEMPT', 'vmi_initial_counts', String(h.hospital_id), { hospital_id: String(h.hospital_id), exempt: !d?.exempt })).catch(() => {}); load(); } catch (e) { ctx.showToast(e?.message || String(e), 'error'); } };
+      const hs = (ctx.appDb.hospitals || []).filter(h => h.hospital_id);
+      const stOf = (d) => !d || !d.status ? (d?.exempt ? 'exempt' : 'none') : d.status === 'Completed' ? 'done' : 'progress';
+      const done = hs.filter(h => stOf(docs?.get(String(h.hospital_id))) === 'done').length;
+      return (
+        <div id="init-count-admin" className="bg-white rounded-2xl border-2 border-amber-200 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="text-lg font-black text-slate-800"><i className="fa-solid fa-clipboard-list text-amber-500 mr-2"></i>นับยาตั้งต้น — เสร็จ {done}/{hs.length} แห่ง</div>
+            <button onClick={load} className="px-3 py-1.5 rounded-lg border text-xs font-bold"><i className="fa-solid fa-rotate mr-1"></i>รีเฟรช</button>
+          </div>
+          <div className="overflow-x-auto"><table className="w-full text-sm" id="init-count-admin-table"><thead className="bg-slate-50 text-xs text-slate-500"><tr><th className="p-2 text-left">รพ.สต.</th><th className="p-2 text-left">สถานะ</th><th className="p-2 text-right">บันทึกแล้ว</th><th className="p-2 text-left">ล่าสุด</th><th className="p-2"></th></tr></thead>
+            <tbody>{!docs ? <tr><td colSpan="5" className="p-4 text-center text-slate-400">กำลังโหลด...</td></tr> : hs.map(h => { const d = docs.get(String(h.hospital_id)); const st = stOf(d); const its = Object.values((d && d.items) || {}); const n = its.filter(e => ['counted', 'none'].includes(initialCountDrugState(e))).length;
+              return <tr key={h.hospital_id} data-hosp={h.hospital_id} className="border-t">
+                <td className="p-2 font-bold">{h.hospital_name}</td>
+                <td className="p-2">{st === 'done' ? <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 text-xs font-black">เสร็จ {formatThaiDate(d.count_ymd)}</span> : st === 'progress' ? <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-xs font-black">{d.status === 'Applying' ? 'บันทึกค้าง' : 'กำลังนับ'}</span> : <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-500 text-xs font-black">ยังไม่เริ่ม</span>}
+                  {d?.exempt && <span className="ml-1 px-2 py-0.5 rounded bg-indigo-100 text-indigo-700 text-xs font-black">ยกเว้น</span>}</td>
+                <td className="p-2 text-right">{st === 'done' && d.summary ? `${d.summary.drugs} รายการ · ${d.summary.lots} Lot` : n ? `${n} รายการ` : '-'}</td>
+                <td className="p-2 text-xs text-slate-500">{d?.updated_at ? formatAppDateTime(d.updated_at) : ''}</td>
+                <td className="p-2 text-right whitespace-nowrap"><button onClick={() => open(h.hospital_id)} className="text-xs font-bold text-blue-700 hover:underline mr-3">เปิดหน้านับ</button>
+                  {st !== 'done' && <button onClick={() => exempt(h, d)} className="init-exempt-btn text-xs font-bold text-indigo-700 hover:underline">{d?.exempt ? 'ยกเลิกยกเว้น' : 'ยกเว้น'}</button>}</td>
+              </tr>; })}</tbody></table></div>
+        </div>
+      );
+    };
     const StockCountStatusView = ({ ctx }) => {
       const [counts, setCounts] = useState(null);
       const load = async () => {
@@ -12648,6 +13098,7 @@ const AdminConfigView = ({ ctx }) => {
       const highCount = rows.filter(r => r.high).length;
       return (
         <div className="space-y-5 animate-fade-in" id="count-status-view">
+          <InitialCountAdminBox ctx={ctx} />
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div><h2 className="text-2xl font-black text-slate-800"><i className="fa-solid fa-clipboard-check text-emerald-600 mr-2"></i>สถานะตรวจนับคลัง รพ.สต.</h2>
               <p className="text-sm text-slate-500 mt-1">ผลตรวจนับล่าสุดของแต่ละแห่ง · ส่วนต่างสูง = มูลค่าส่วนต่าง ≥ {COUNT_HIGH_VALUE.toLocaleString('th-TH')} บาท หรือรายการไม่ตรง ≥ {COUNT_HIGH_PCT}% · LINE เตือนนับอัตโนมัติวันที่ 1–7 ของเดือน (ถึงแห่งที่ยังไม่นับ)</p></div>

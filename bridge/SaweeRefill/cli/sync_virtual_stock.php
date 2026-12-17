@@ -1,6 +1,11 @@
 <?php
 /**
- * Sawee Rxfill Virtual Stock Engine v1.3
+ * Sawee Rxfill Virtual Stock Engine v1.4
+ *
+ * v1.4 (เว็บ v6.39 นับยาตั้งต้น): อ่าน vmi_initial_counts/{hospital}
+ * - status=Completed → ไม่ประมวลผลใบเบิกที่อนุมัติก่อน/ตรงเวลานับเสร็จ (completed_at) อีก
+ *   (ยาของรอบก่อนนับอยู่ในผลนับแล้ว — ไม่รับเข้า Lot/กระทบยอดซ้ำ)
+ * - meta ยังไม่ initialized แต่นับเสร็จแล้ว → ตั้ง meta initialized (cutover = completed_at) โดยไม่สร้าง Lot INVS_BASELINE
  *
  * v1.3 (เว็บ v6.33): รายการที่มี emergencyInStock=true (ใบ ฉ นับเข้ายอดเหลือ/เครดิตแล้ว)
  * - กระทบยอด Lot ใช้ยอด "ก่อนรับของใบนี้" = (ยอดนับ หรือ systemStock) + returnCreditAdj − ใบ ฉ
@@ -20,7 +25,7 @@
 declare(strict_types=1);
 date_default_timezone_set('Asia/Bangkok');
 
-const VSTOCK_VERSION = '1.3.0';
+const VSTOCK_VERSION = '1.4.0';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FIRESTORE_SCOPE = 'https://www.googleapis.com/auth/datastore';
 
@@ -211,6 +216,20 @@ try {
         $hospitalId=cleanV($hospital['hospital_id']??$hospital['_doc_id']);
         try {
             $meta=getDocV($project,'vmi_stock_meta',$hospitalId,$token);
+            // v1.4 นับยาตั้งต้น
+            $initCount=getDocV($project,'vmi_initial_counts',$hospitalId,$token); $reads++;
+            $initDoneAt=($initCount && cleanV($initCount['status']??'')==='Completed') ? cleanV($initCount['completed_at']??'') : '';
+
+            if ((!$meta || ($meta['initialized']??false)!==true) && $initDoneAt!=='') {
+                commitDocsV($project,$token,[['collection'=>'vmi_stock_meta','id'=>$hospitalId,'fields'=>[
+                    'hospital_id'=>$hospitalId,'initialized'=>true,'initialized_at'=>$now,'cutover_at'=>$initDoneAt,'baseline_lot_count'=>0,
+                    'baseline_total_qty'=>0.0,'baseline_source'=>'INITIAL_COUNT','initial_count_id'=>cleanV($initCount['count_id']??''),
+                    'last_engine_sync_at'=>$now,'status'=>'INITIALIZED','virtual_stock_version'=>VSTOCK_VERSION,'schema_version'=>18
+                ]]]);
+                $initialized++;
+                vlog('INFO',"{$hospitalId}: initialized from initial count (no INVS baseline)",['cutover'=>$initDoneAt]);
+                continue;
+            }
 
             // First run is a cutover snapshot only. Historical requisitions before cutover are intentionally not replayed.
             if (!$meta || ($meta['initialized']??false)!==true) {
@@ -248,6 +267,7 @@ try {
             }
 
             $cutover=cleanV($meta['cutover_at']??$meta['initialized_at']??'');
+            if ($initDoneAt!=='' && strcmp($initDoneAt,$cutover)>0) $cutover=$initDoneAt; // v1.4 ใบก่อนนับเสร็จไม่ประมวลผล
             try { $reqs=queryEqManyV($project,'requisitions',['hospitalId'=>$hospitalId,'status'=>'Completed'],$token,5000); }
             catch (Throwable $qe) { $reqs=queryEqV($project,'requisitions','hospitalId',$hospitalId,$token,5000); }
             $reads+=max(1,count($reqs));

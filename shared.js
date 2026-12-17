@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.41.0';
+const APP_VERSION = '6.42.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -73,6 +73,83 @@ const VACCINE_ROW_TEMPLATE = [
   { id:'v25', group_id:'g6', group_name:'คลินิก วัคซีนผู้ใหญ่', no:'25', name:'23. MR (นศ.ทางการแพทย์และสาธารณสุข) (10 doses)', drug_id:'17302', calc:{ factor:1.01, divisor:10, dose:10 } },
   { id:'v26', group_id:'g6', group_name:'คลินิก วัคซีนผู้ใหญ่', no:'26', name:'24. HB (บุคลากรทางการแพทย์และสาธารณสุข) (1 dose)', drug_id:'17301', calc:{ factor:1.01, divisor:1, dose:1 } }
 ];
+
+// v6.42 แบบฟอร์ม ว.3/1 (ปี 2569) — 25 ข้อ (27 แถว) ตามแบบฟอร์มจริงที่ รพ.สต. ใช้
+const W31_2569 = 'w31-2569';
+const W31_2567 = 'w31-2567';
+const VACCINE_ROW_TEMPLATE_2569 = (function () {
+  const g = { g1:'เด็กแรกเกิด ถึง 5 ปี', g2:'นักเรียน ป.1 (เก็บตก ในรายที่ได้ ไม่ครบถ้วน)', g3:'นักเรียนหญิง ป.5', g4:'นักเรียน ป.6', g5:'หญิงตั้งครรภ์', g6:'คลินิกวัคซีนผู้ใหญ่' };
+  const rows = [
+    ['g1','1. HB (2 โดส)','17301',1.11,2,2], ['g1','2. BCG (10 โดส)','17201',2,10,10],
+    ['g1','3. DTP-HB-Hib (10 โดส)','17207',1.33,10,10], ['g1','4. IPV (1 โดส)','17208',1.01,1,1],
+    ['g1','5. Rota (1 โดส)','17210',1.01,1,1], ['g1','6.1 PCV (5 โดส)','',1.33,5,5],
+    ['g1','6.2 PCV (1 โดส)','',1.01,1,1], ['g1','7. OPV (20 โดส)','17205',1.33,20,20],
+    ['g1','8. MMR (1 โดส)','17302',1.01,1,1], ['g1','9.1 LAJE (1 โดส)','17209',1.01,1,1],
+    ['g1','9.2 JE เชื้อตาย (1 โดส)','17209',1.01,1,1], ['g1','10. DTP (10 โดส)','17202',1.33,10,10],
+    ['g2','11. MMR (1 โดส)','17302',1.01,1,1], ['g2','12. BCG (10 โดส)','17201',1.11,10,10],
+    ['g2','13. OPV (20 โดส)','17205',1.11,20,20], ['g2','14. dT (10 โดส)','17206',1.11,10,10],
+    ['g2','15. HB (2 โดส)','17301',1.11,2,2], ['g2','16. LAJE (1 โดส)','17209',1.01,1,1],
+    ['g2','17. IPV (1 โดส)','17208',1.01,1,1],
+    ['g3','18. HPV (1 โดส)','17212',1.01,1,1],
+    ['g4','19. dT (10 โดส)','17206',1.11,10,10],
+    ['g5','20. dT (10 โดส)','17206',1.33,10,10], ['g5','21. Influenza (1 โดส)','07407',1.01,1,1],
+    ['g5','22. aP (1 โดส)','17211',1.01,1,1],
+    ['g6','23. dT (10 โดส)','17206',1.33,10,10],
+    ['g6','24. MR (บุคลากรและนักศึกษาทางการแพทย์ฯ) (10 โดส)','17302',1.01,10,10],
+    ['g6','25. HB (บุคลากรทางการแพทย์และสาธารณสุข) (1 โดส)','17301',1.01,1,1]
+  ];
+  return rows.map(function (r, i) {
+    const no = String(i + 1).padStart(2, '0');
+    return { id:'w' + no, group_id:r[0], group_name:g[r[0]], no:no, name:r[1], drug_id:r[2], calc:{ factor:r[3], divisor:r[4], dose:r[5] } };
+  });
+})();
+
+// ผู้ลงนาม ว.3/1 (ปี 2569) ครบทุกตำแหน่งตามแบบฟอร์มตัวอย่าง — ซ่อนแถวที่ไม่ใช้ได้ · แก้ได้ทุกช่อง
+const VACCINE_SIGNERS_DEFAULT = [
+  { key:'requester', role:'ผู้เบิก', name:'', position:'', date:'', show:true },
+  { key:'rpst_head', role:'ผู้อนุมัติ', name:'', position:'ผอ.รพ.สต.', date:'', show:true },
+  { key:'pao', role:'ผู้อนุมัติ', name:'', position:'ผอ.รพ.สต. ปฏิบัติราชการแทนนายกองค์การบริหารส่วนจังหวัดชุมพร', date:'', show:true },
+  { key:'district', role:'สาธารณสุขอำเภอ', name:'', position:'สาธารณสุขอำเภอสวี', date:'', show:true },
+  { key:'director', role:'ผู้อนุมัติ', name:'', position:'ผู้อำนวยการโรงพยาบาลสวี', date:'', show:true },
+  { key:'dispenser', role:'ผู้จ่าย', name:'', position:'จพ.เภสัชกรรมปฏิบัติงาน', date:'', show:true },
+  { key:'receiver', role:'ผู้รับ', name:'', position:'', date:'', show:true }
+];
+
+// ผู้ลงนามของใบใหม่: ใบล่าสุดของ รพ.สต. เดียวกัน (= ค่าประจำ รพ.สต.) → ค่าเริ่มต้น · วันที่ไม่ยกมา
+const vaccineSignersFor = function (prevDoc, opts) {
+  opts = opts || {};
+  const prev = (prevDoc && Array.isArray(prevDoc.signers)) ? prevDoc.signers : [];
+  return VACCINE_SIGNERS_DEFAULT.map(function (d) {
+    const p = prev.find(function (x) { return x && x.key === d.key; });
+    const out = Object.assign({}, d, p ? { role: p.role ?? d.role, name: p.name ?? '', position: p.position ?? d.position, show: p.show !== false } : {});
+    out.date = '';
+    if (!p) {
+      const hn = safeText(opts.hospitalName);
+      if (d.key === 'requester') { out.name = safeText(opts.userName); out.position = safeText(opts.userPosition); }
+      if (d.key === 'rpst_head' && hn) out.position = 'ผอ.' + hn;
+      if (d.key === 'pao' && hn) out.position = 'ผอ.' + hn + ' ปฏิบัติราชการแทนนายกองค์การบริหารส่วนจังหวัดชุมพร';
+      if (d.key === 'director' && opts.directorName) out.name = safeText(opts.directorName);
+      if (d.key === 'receiver') { out.name = safeText(opts.userName); out.position = safeText(opts.userPosition); }
+    }
+    return out;
+  });
+};
+
+// ยอดคงเหลือยกมาที่คาดไว้ = (ยกมา + ที่ขอเบิก ของใบเดือนก่อน) − ที่เปิดใช้เดือนที่ผ่านมา (ไม่ติดลบ)
+const vaccineCarrySuggest = function (prevRow, opened) {
+  if (!prevRow) return null;
+  const have = parseVaccineNum(prevRow.carry) + parseVaccineNum(prevRow.request);
+  if (have <= 0 && String(opened ?? '').trim() === '') return null;
+  return Math.max(0, have - parseVaccineNum(opened));
+};
+
+// ใบเดือนก่อนที่ใช้รุ่นแบบฟอร์มเดียวกัน (จับคู่แถวด้วย id) — ไม่มีใช้ใบล่าสุดของ รพ.สต. ก่อนเดือนนี้
+const vaccinePrevDoc = function (reqs, hospitalId, month, year) {
+  const key = Number(year) * 100 + Number(month);
+  return (reqs || [])
+    .filter(function (r) { return String(r.hospitalId) === String(hospitalId) && (Number(r.year) * 100 + Number(r.month)) < key; })
+    .sort(function (a, b) { return (Number(b.year) * 100 + Number(b.month)) - (Number(a.year) * 100 + Number(a.month)); })[0] || null;
+};
 
 const VACCINE_LABELS_DEFAULT = {
   formTitle: 'แบบฟอร์ม ว.3/1',
@@ -229,7 +306,8 @@ const vaccineDocId = (hospitalId, month, year) =>
 
 const getVaccineTerm = (month, year) => getFiscalInfo(Number(month), Number(year)).term;
 
-const buildVaccineRows = () => VACCINE_ROW_TEMPLATE.map(function (r) {
+const vaccineTemplateFor = (version) => version === W31_2569 ? VACCINE_ROW_TEMPLATE_2569 : VACCINE_ROW_TEMPLATE;
+const buildVaccineRows = (version) => vaccineTemplateFor(version).map(function (r) {
   return Object.assign({}, r, { calc: Object.assign({}, r.calc), target: '', carry: '', served: '', opened: '' });
 });
 

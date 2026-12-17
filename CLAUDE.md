@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.41.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.42.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -388,3 +388,11 @@
 - แอดมิน ViewReqView `#req-reject-rb` "ส่งกลับ – รบ.301 ผิดรูปแบบ" → `#rb-reject-modal` (`RB301_REJECT_REASONS` ช่วงวันที่ผิด/ไม่ใช่ไฟล์ รบ.301/ไม่ได้นำเข้า/อื่น ๆ + หมายเหตุ) → transaction Rejected, `reject_kind:'rb301'`, reject_reason/_text/note · audit REQUISITION_REJECT_RB301 · line-notify action `rejected` แจ้ง จนท. รพ.สต.
   - รพ.สต. เห็นเหตุผลที่แดชบอร์ด (`#dash-reject-reason`) และหน้าแก้ใบ (`#req-rejected-reason`)
 - tests/v641.js
+
+## v6.42 เฟส D ใบวัคซีน ว.3/1 (ปี 2569)
+- ใบใหม่ `form_version:'w31-2569'` = `VACCINE_ROW_TEMPLATE_2569` 25 ข้อ (27 แถว: 6.1/6.2 PCV, 9.1/9.2 JE) ลำดับตามแบบฟอร์มจริง · ใบเดิม (`w31-2567` หรือไม่มี) เปิด/พิมพ์แบบเดิม 26 แถว + ลายเซ็นเดิม (`vaccineTemplateFor`/`buildVaccineRows(version)`)
+  - PCV ยังไม่มีรหัสยา (drug_id ว่าง = ไม่จับคู่ ไม่มีราคา) · หัวคอลัมน์ "(ขวด/หลอด)" · ปี 2569
+- ผู้ลงนาม `signers[{key,role,name,position,date,show}]` 7 ตำแหน่ง (`VACCINE_SIGNERS_DEFAULT`): ผู้เบิก · ผอ.รพ.สต. · ผอ.รพ.สต. ปฏิบัติราชการแทนนายก อบจ.ชุมพร · สาธารณสุขอำเภอ · ผอ.รพ.สวี · ผู้จ่าย (จพ.เภสัชกรรม) · ผู้รับ
+  - แก้ได้ทุกช่อง (`VacPen` ไอคอน ✎ ไม่พิมพ์) · ปุ่มซ่อน/แสดงรายแถว (ซ่อน = ไม่พิมพ์) · ค่าประจำ รพ.สต. = ใบล่าสุดของ รพ.สต. (`vaccinePrevDoc` + `vaccineSignersFor`, ไม่ยกวันที่) — ไม่ต้องแก้ rules
+- ผลเดือนที่ผ่านมา: ยอดคงเหลือยกมาที่คาด = ยกมา + ที่ขอเบิก (ใบเดือนก่อน รุ่นเดียวกัน) − ที่เปิดใช้ (`vaccineCarrySuggest`) แสดง ≈ ในช่อง (ไม่พิมพ์) + ปุ่ม `#vac-fill-carry` เติมให้ แก้ได้
+- tests/v642.js

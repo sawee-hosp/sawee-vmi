@@ -161,6 +161,19 @@
     .vac-signspace { height: 9mm; }
     .vac-signpos { text-align: center; }
     .vac-note { margin-top: 4mm; font-size: 11pt; font-style: italic; }
+    /* v6.42 ผู้ลงนาม ว.3/1 (ปี 2569) 7 ตำแหน่ง */
+    .vac-signers { margin-top: 3mm; font-size: 13pt; }
+    .vac-signrow { display: flex; align-items: baseline; gap: 2mm; margin-bottom: 1.6mm; position: relative; }
+    .vac-sg-a { width: 44%; display: flex; gap: 1mm; align-items: baseline; }
+    .vac-sg-a .vac-dots { flex: 1; text-align: center; }
+    .vac-sg-b { width: 36%; }
+    .vac-sg-c { width: 20%; }
+    .vac-pen-wrap { white-space: normal; }
+    .vac-pencil { font-size: 10pt; color: #7c3aed; margin-left: 1mm; cursor: pointer; opacity: .8; user-select: none; }
+    .vac-sign-toggle { position: absolute; right: -24mm; top: 0; font-size: 9pt; color: #64748b; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 6px; padding: 0 2mm; }
+    .vac-sign-hidden { opacity: .35; }
+    .vac-carry-td { position: relative; }
+    .vac-hint { position: absolute; right: 0.5mm; bottom: 0; font-size: 7.5pt; color: #7c3aed; }
 
     @media print {
       .vac-stage { display: block; padding: 0; background: #fff; border-radius: 0; overflow: visible; }
@@ -182,6 +195,10 @@
       .vac-sign { margin-top: 2mm; }
       .vac-signspace { height: 7mm; }
       .vac-note { margin-top: 2mm; }
+      .vac-sign-hidden { display: none !important; }
+      .vac-signers { margin-top: 1.5mm; font-size: 12.5pt; }
+      .vac-signrow { margin-bottom: 0.3mm; }
+      .vac-signers ~ .vac-note { margin-top: 1mm; font-size: 10.5pt; }
     }
 
     .loader { border: 4px solid #f3f3f3; border-top: 4px solid #0d9488; border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite; }
@@ -234,11 +251,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.41.0"></script>
+  <script src="shared.js?v=6.42.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.41.0';
+      var need = '6.42.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -8687,6 +8704,14 @@ const MapDashboardView = ({ ctx }) => {
       );
     };
 
+    // v6.42 ช่องแก้ได้ + ไอคอนดินสอ (ไม่พิมพ์) — คลิกดินสอเพื่อแก้
+    const VacPen = ({ value, onChange, placeholder = '' }) => (
+      <span className="vac-pen-wrap">
+        <VacEdit value={value} onChange={onChange} placeholder={placeholder} />
+        <span className="vac-pencil no-print" title="แก้ไขได้" onClick={e => { const el = e.currentTarget.previousSibling; if (el && el.focus) el.focus(); }}>✎</span>
+      </span>
+    );
+
     const VaccineReqView = ({ ctx }) => {
       const isAdmin = normalizeUserRole(ctx.currentUser?.role) === 'admin';
 
@@ -8711,9 +8736,15 @@ const MapDashboardView = ({ ctx }) => {
       const fiscal = getFiscalInfo(Number(month), Number(year));
       const prevPeriod = getPreviousCalendarPeriod(month, year);
 
+      const prevDoc = useMemo(() => vaccinePrevDoc(allVaccineReqs, hospId, month, year), [allVaccineReqs, hospId, month, year]);
+
       useEffect(() => {
         if (!hospId) { setDoc(null); return; }
+        // v6.42 ใบใหม่ = ว.3/1 (ปี 2569) 25 ข้อ + ผู้ลงนามครบ · ใบเดิมเปิด/พิมพ์ด้วยรุ่นที่บันทึกไว้
+        const version = existing ? (existing.form_version || W31_2567) : W31_2569;
+        const is69 = version === W31_2569;
         const base = {
+          form_version: version,
           id: docId, hospitalId: hospId,
           month: Number(month), year: Number(year),
           fiscal_year: fiscal.fiscalYear,
@@ -8721,15 +8752,21 @@ const MapDashboardView = ({ ctx }) => {
           doc_no: '', unit_name: hospital?.hospital_name || '', date_text: '',
           req_month_text: `${THAI_MONTHS[Number(month) - 1]} ${Number(year) + 543}`,
           prev_month_text: `${THAI_MONTHS[prevPeriod.month - 1]} ${prevPeriod.year + 543}`,
-          labels: { ...VACCINE_LABELS_DEFAULT, signName: ctx.currentUser?.name || '', signPosition: ctx.currentUser?.position || '' },
-          rows: buildVaccineRows(), isNew: true
+          labels: { ...VACCINE_LABELS_DEFAULT, signName: ctx.currentUser?.name || '', signPosition: ctx.currentUser?.position || '',
+            ...(is69 ? { formYear: '(ปี 2569)', colVialHead: 'จำนวนวัคซีน (ขวด/หลอด)', colOpened: 'จำนวนวัคซีนที่เปิดใช้ (ขวด/หลอด)' } : {}) },
+          signers: vaccineSignersFor(prevDoc, { hospitalName: hospital?.hospital_name || '', userName: isAdmin ? '' : (ctx.currentUser?.name || ''), userPosition: isAdmin ? '' : (ctx.currentUser?.position || '') }),
+          rows: buildVaccineRows(version), isNew: true
         };
+        if (!existing && prevDoc) {
+          if (safeText(prevDoc.labels?.toText)) base.labels.toText = prevDoc.labels.toText;
+        }
         if (existing) {
           const savedRows = Array.isArray(existing.rows) ? existing.rows : [];
           setDoc({
             ...base, ...existing,
             labels: migrateVaccineLabels(existing.labels),
-            rows: buildVaccineRows().map(t => {
+            signers: Array.isArray(existing.signers) ? existing.signers : base.signers,
+            rows: buildVaccineRows(version).map(t => {
               const saved = savedRows.find(r => r.id === t.id);
               return saved ? { ...t, ...saved, calc: t.calc } : t;
             }),
@@ -8737,10 +8774,14 @@ const MapDashboardView = ({ ctx }) => {
           });
         } else setDoc(base);
         setIsDirty(false);
-      }, [hospId, month, year, existing?.updated_at]);
+      }, [hospId, month, year, existing?.updated_at, prevDoc?.id]);
 
       const setLabel = (key, value) => { setDoc(d => ({ ...d, labels: { ...d.labels, [key]: value } })); setIsDirty(true); };
       const setField = (key, value) => { setDoc(d => ({ ...d, [key]: value })); setIsDirty(true); };
+      const setSigner = (key, field, value) => {
+        setDoc(d => ({ ...d, signers: (d.signers || []).map(x => x.key === key ? { ...x, [field]: value } : x) }));
+        setIsDirty(true);
+      };
       const setRow = (rid, key, value) => {
         setDoc(d => ({ ...d, rows: d.rows.map(r => r.id === rid ? { ...r, [key]: value } : r) }));
         setIsDirty(true);
@@ -8756,6 +8797,24 @@ const MapDashboardView = ({ ctx }) => {
       }, [allVaccineReqs, doc?.term, doc?.fiscal_year, doc?.id, hospId]);
 
       const unmatched = useMemo(() => computed.rows.filter(r => !r.matched), [computed]);
+      // v6.42 ยอดยกมาที่คาดไว้จากใบเดือนก่อน (รุ่นเดียวกัน จับคู่ id แถว)
+      const carryHints = useMemo(() => {
+        const out = {};
+        if (!doc || !prevDoc || (prevDoc.form_version || W31_2567) !== doc.form_version) return out;
+        const prevRows = Array.isArray(prevDoc.rows) ? prevDoc.rows : [];
+        doc.rows.forEach(r => {
+          const v = vaccineCarrySuggest(prevRows.find(p => p.id === r.id), r.opened);
+          if (v !== null) out[r.id] = v;
+        });
+        return out;
+      }, [doc, prevDoc]);
+      const fillCarryFromPrev = () => {
+        const n = Object.keys(carryHints).length;
+        if (!n) return ctx.showToast('ไม่มีข้อมูลใบเดือนก่อนให้เติม', 'error');
+        setDoc(d => ({ ...d, rows: d.rows.map(r => carryHints[r.id] !== undefined ? { ...r, carry: String(carryHints[r.id]) } : r) }));
+        setIsDirty(true);
+        ctx.showToast('เติมยอดคงเหลือยกมาจากใบเดือนก่อน ' + n + ' แถว (ตรวจ/แก้ได้)');
+      };
 
       const handleSave = async () => {
         if (!doc || !hospId) return;
@@ -8771,6 +8830,7 @@ const MapDashboardView = ({ ctx }) => {
             doc_no: safeText(doc.doc_no), unit_name: safeText(doc.unit_name), date_text: safeText(doc.date_text),
             req_month_text: safeText(doc.req_month_text), prev_month_text: safeText(doc.prev_month_text),
             labels: doc.labels,
+            ...(doc.form_version === W31_2569 ? { signers: (doc.signers || []).map(x => ({ key: x.key, role: safeText(x.role), name: safeText(x.name), position: safeText(x.position), date: safeText(x.date), show: x.show !== false })) } : {}),
             rows: snap.rows.map(r => ({
               id: r.id, no: r.no, name: r.name, group_id: r.group_id, group_name: r.group_name,
               drug_id: r.drug_id, drug_name: r.drug_name, dose_per_vial: r.calc.dose,
@@ -8782,7 +8842,7 @@ const MapDashboardView = ({ ctx }) => {
             totals: snap.totals,
             total_requested_vials: snap.totals.requested_vials,
             total_value: snap.totals.total_value,
-            form_kind: 'vaccine_w31', form_version: 'w31-2567',
+            form_kind: 'vaccine_w31', form_version: doc.form_version || W31_2567,
             updated_by_uid: ctx.currentUser?.uid || '', updated_by_name: ctx.currentUser?.name || '',
             updated_at: firebase.firestore.FieldValue.serverTimestamp(),
             schema_version: APP_SCHEMA_VERSION
@@ -8881,6 +8941,17 @@ const MapDashboardView = ({ ctx }) => {
               {existing && <span className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2"><i className="fa-solid fa-circle-check mr-1"></i> กำลังแก้ไขใบเดิมของเดือนนี้</span>}
               {isDirty && <span className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">มีการแก้ไขที่ยังไม่ได้บันทึก</span>}
               {existing && <button onClick={() => handleDelete(doc)} className="text-xs font-bold text-red-600 border border-red-200 bg-red-50 rounded-lg px-3 py-2 hover:bg-red-100"><i className="fa-solid fa-trash mr-1"></i> ลบใบนี้</button>}
+            </div>
+
+            <div className="border-t pt-3 flex flex-wrap items-center gap-3 text-xs" id="vac-prev-box">
+              <span className="text-slate-600"><span className="text-violet-600 font-bold mr-1">✎</span> = แก้ไขได้ (คลิกที่ข้อความบนแบบฟอร์ม)</span>
+              {prevDoc ? (
+                <>
+                  <span className="text-slate-500">ใบเดือนก่อน: {THAI_MONTHS[Number(prevDoc.month) - 1]} {Number(prevDoc.year) + 543}{(prevDoc.form_version || W31_2567) !== doc.form_version ? ' (คนละรุ่นแบบฟอร์ม)' : ''}</span>
+                  {Object.keys(carryHints).length > 0 && <button id="vac-fill-carry" onClick={fillCarryFromPrev} className="font-bold text-violet-700 border border-violet-300 bg-violet-50 rounded-lg px-3 py-1.5 hover:bg-violet-100"><i className="fa-solid fa-wand-magic-sparkles mr-1"></i> เติมยอดคงเหลือยกมาจากใบเดือนก่อน</button>}
+                  <span className="text-slate-400">ยอดยกมาที่คาด = ยกมา + ที่ขอเบิก (ใบเดือนก่อน) − ที่เปิดใช้เดือนที่ผ่านมา</span>
+                </>
+              ) : <span className="text-slate-400">ยังไม่มีใบเดือนก่อนในระบบ — กรอกผลเดือนที่ผ่านมาเอง</span>}
             </div>
 
             <div className="border-t pt-3 flex flex-wrap items-center gap-4 text-xs">
@@ -8991,7 +9062,7 @@ const MapDashboardView = ({ ctx }) => {
                     <td className="vac-name"><VacEdit block value={r.name} onChange={v => setRow(r.id, 'name', v)} /></td>
                     <td className="vac-fill"><VacNum value={r.target} onChange={v => setRow(r.id, 'target', v)} /></td>
                     <td className="vac-calc">{dash(r.need > 0 ? r.need : '')}</td>
-                    <td className="vac-fill"><VacNum value={r.carry} onChange={v => setRow(r.id, 'carry', v)} /></td>
+                    <td className="vac-fill vac-carry-td"><VacNum value={r.carry} onChange={v => setRow(r.id, 'carry', v)} />{carryHints[r.id] !== undefined && String(carryHints[r.id]) !== String(r.carry ?? '') && <span className="vac-hint no-print" title="ยอดยกมาที่คาดจากใบเดือนก่อน">≈{carryHints[r.id]}</span>}</td>
                     <td className="vac-calc">{dash(r.request > 0 ? r.request : '')}</td>
                     <td className="vac-fill"><VacNum value={r.served} onChange={v => setRow(r.id, 'served', v)} /></td>
                     <td className="vac-fill"><VacNum value={r.opened} onChange={v => setRow(r.id, 'opened', v)} /></td>
@@ -9001,6 +9072,25 @@ const MapDashboardView = ({ ctx }) => {
               </tbody>
             </table>
 
+            {doc.form_version === W31_2569 ? (
+              <div className="vac-signers" id="vac-signers">
+                {(doc.signers || []).map(sg => (
+                  <div key={sg.key} className={`vac-signrow ${sg.show === false ? 'vac-sign-hidden' : ''}`} data-key={sg.key}>
+                    <span className="vac-sg-a">
+                      <VacPen value={sg.role} onChange={v => setSigner(sg.key, 'role', v)} />
+                      <span className="vac-dots">
+                        <VacPen value={sg.name} onChange={v => setSigner(sg.key, 'name', v)} placeholder="......................................................" />
+                      </span>
+                    </span>
+                    <span className="vac-sg-b">ตำแหน่ง <VacPen value={sg.position} onChange={v => setSigner(sg.key, 'position', v)} placeholder="............................................................" /></span>
+                    <span className="vac-sg-c">วันที่ <VacPen value={sg.date} onChange={v => setSigner(sg.key, 'date', v)} placeholder="................................" /></span>
+                    <button type="button" className="vac-sign-toggle no-print" onClick={() => setSigner(sg.key, 'show', sg.show === false)} title={sg.show === false ? 'แสดงแถวนี้ในใบพิมพ์' : 'ซ่อนแถวนี้ (ไม่พิมพ์)'}>
+                      <i className={`fa-solid ${sg.show === false ? 'fa-eye' : 'fa-eye-slash'}`}></i> {sg.show === false ? 'แสดง' : 'ซ่อน'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
             <div className="vac-sign">
               <VacEdit block value={L.closing} onChange={v => setLabel('closing', v)} />
               <div className="vac-signspace"></div>
@@ -9010,6 +9100,7 @@ const MapDashboardView = ({ ctx }) => {
                 <VacEdit value={L.signPosition} onChange={v => setLabel('signPosition', v)} className="vac-fillin" placeholder="……………………………………....." />
               </div>
             </div>
+            )}
 
             <div className="vac-note">
               <VacEdit block value={L.note} onChange={v => setLabel('note', v)} />

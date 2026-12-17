@@ -234,11 +234,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.36.0"></script>
+  <script src="shared.js?v=6.37.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.36.0';
+      var need = '6.37.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -2191,6 +2191,134 @@ const ReturnDrugView = ({ ctx }) => {
                 <td className="p-2 text-right cr-short">{x.shortN} / {x.shortDays}</td><td className="p-2 text-right font-bold cr-mos">{mosTxt(x.mos, x.countedHosps === 0)}</td><td className="p-2 text-right text-slate-500">{x.noCountHosps}</td></tr>)}
                 {!dRows.length && <tr><td colSpan="9" className="p-6 text-center text-slate-400">ไม่มีข้อมูลในช่วงนี้</td></tr>}</tbody></table>}
           </div>
+        </div>
+      );
+    };
+
+    // v6.37 เฟส 5 จำลองสูตร Target — อ่านอย่างเดียว ไม่เปลี่ยนสูตรจริง/ข้อมูล
+    const SimChart = ({ pair, focus }) => {
+      const ms = pair.months; const W = 640, H = 200, PL = 44, PR = 8, PT = 10, PB = 28;
+      const maxV = Math.max(1, ...ms.map(m => Math.max(m.d, m.F0, m[focus])));
+      const bw = (W - PL - PR) / Math.max(1, ms.length); const y = (v) => PT + (H - PT - PB) * (1 - v / maxV); const x = (i) => PL + bw * i + bw / 2;
+      const line = (f) => ms.map((m, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(m[f]).toFixed(1)}`).join(' ');
+      const fq = (v) => formatQty(v, pair.pack);
+      return (
+        <div id="sim-chart">
+          <div className="flex flex-wrap gap-3 text-xs mb-1"><span><span className="inline-block w-3 h-3 rounded-sm bg-slate-300 mr-1 align-middle"></span>ยอดใช้จริง</span><span><span className="inline-block w-4 h-0.5 bg-sky-600 mr-1 align-middle"></span>Target F0 (ปัจจุบัน)</span><span><span className="inline-block w-4 h-0.5 bg-orange-500 mr-1 align-middle"></span>Target {focus}</span><span className="text-red-600 font-bold">● = ขาด (ใช้เกิน Target)</span></div>
+          <svg viewBox={`0 0 ${W} ${H}`} className="w-full max-w-3xl bg-white" role="img" aria-label="ยอดใช้จริงเทียบ Target">
+            {[0, 0.5, 1].map(f => <g key={f}><line x1={PL} x2={W - PR} y1={y(maxV * f)} y2={y(maxV * f)} stroke="#e2e8f0" /><text x={PL - 4} y={y(maxV * f) + 3} textAnchor="end" fontSize="9" fill="#64748b">{Math.round(maxV * f).toLocaleString()}</text></g>)}
+            {ms.map((m, i) => <g key={m.key}><rect x={x(i) - bw * 0.35} y={y(m.d)} width={bw * 0.7} height={Math.max(0, H - PB - y(m.d))} rx="3" fill="#cbd5e1"><title>{`${m.key} ใช้ ${fq(m.d)} · F0 ${fq(m.F0)} · ${focus} ${fq(m[focus])}`}</title></rect>
+              {(i % Math.ceil(ms.length / 12) === 0) && <text x={x(i)} y={H - PB + 12} textAnchor="middle" fontSize="9" fill="#64748b">{m.key.slice(2)}</text>}
+              {m.d > m.F0 && <circle cx={x(i) - 3} cy={y(m.d) - 5} r="3" fill="#0284c7" stroke="#fff" strokeWidth="1"><title>F0 ขาด</title></circle>}
+              {m.d > m[focus] && <circle cx={x(i) + 3} cy={y(m.d) - 5} r="3" fill="#f97316" stroke="#fff" strokeWidth="1"><title>{focus} ขาด</title></circle>}</g>)}
+            <path d={line('F0')} fill="none" stroke="#0284c7" strokeWidth="2" />
+            <path d={line(focus)} fill="none" stroke="#f97316" strokeWidth="2" strokeDasharray={focus === 'F0' ? '' : '5 3'} />
+          </svg>
+          <div className="overflow-auto mt-2"><table className="text-[11px]" id="sim-chart-table"><tbody>
+            <tr><td className="pr-2 font-bold">เดือน</td>{ms.map(m => <td key={m.key} className="px-1 text-center">{m.key.slice(2)}</td>)}</tr>
+            <tr><td className="pr-2 font-bold">ใช้จริง</td>{ms.map(m => <td key={m.key} className="px-1 text-center">{fq(m.d)}</td>)}</tr>
+            <tr><td className="pr-2 font-bold text-sky-700">F0</td>{ms.map(m => <td key={m.key} className={`px-1 text-center ${m.d > m.F0 ? 'text-red-600 font-bold' : ''}`}>{fq(m.F0)}</td>)}</tr>
+            <tr><td className="pr-2 font-bold text-orange-600">{focus}</td>{ms.map(m => <td key={m.key} className={`px-1 text-center ${m.d > m[focus] ? 'text-red-600 font-bold' : ''}`}>{fq(m[focus])}</td>)}</tr>
+          </tbody></table></div>
+        </div>
+      );
+    };
+    const TargetSimView = ({ ctx }) => {
+      const now = new Date();
+      const ym = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+      const [from, setFrom] = useState(ym(new Date(now.getFullYear(), now.getMonth() - 23, 1)));
+      const [to, setTo] = useState(ym(now));
+      const [hosp, setHosp] = useState('');
+      const [z, setZ] = useState('1.645');
+      const [buffer, setBuffer] = useState('10');
+      const [tol, setTol] = useState('10');
+      const [focus, setFocus] = useState('F4');
+      const [tab, setTab] = useState('sum');
+      const [onlyCyclic, setOnlyCyclic] = useState(false);
+      const [hists, setHists] = useState(null);
+      const [shortages, setShortages] = useState([]);
+      const [selDrug, setSelDrug] = useState('');
+      const [selPair, setSelPair] = useState('');
+      useEffect(() => {
+        let alive = true;
+        Promise.all([db.collection('historical_usages').get(), db.collection('drug_shortages').get().catch(() => ({ docs: [] }))])
+          .then(([a, b]) => { if (!alive) return; setHists(a.docs.map(d => d.data())); setShortages(b.docs.map(d => d.data())); })
+          .catch(e => { ctx.showToast('โหลดประวัติยอดใช้ไม่สำเร็จ: ' + (e?.message || e), 'error'); alive && setHists([]); });
+        return () => { alive = false; };
+      }, []);
+      const keyOf = (s) => { const [yy, mm] = String(s || '').split('-').map(Number); return yy * 100 + mm; };
+      const drugsMap = useMemo(() => new Map((ctx.appDb.drugs || []).map(d => [String(d.drug_id), d])), [ctx.appDb.drugs]);
+      const sim = useMemo(() => hists ? simBacktest(hists, { fromKey: keyOf(from), toKey: keyOf(to), z: Number(z), buffer: toNonNegativeNumber(buffer), hospitalId: hosp, drugs: drugsMap }) : null, [hists, from, to, z, buffer, hosp, drugsMap]);
+      const shortBy = useMemo(() => {
+        const fromYmd = from + '-01', toYmd2 = to + '-31'; const h = new Map(), d = new Map();
+        shortages.filter(s => s && s.status !== 'Cancelled' && (!hosp || String(s.hospitalId) === hosp) && String(s.start_ymd || '') >= fromYmd && String(s.start_ymd || '') <= toYmd2)
+          .forEach(s => { h.set(String(s.hospitalId), (h.get(String(s.hospitalId)) || 0) + 1); d.set(String(s.drugId), (d.get(String(s.drugId)) || 0) + 1); });
+        return { h, d, n: [...h.values()].reduce((a, b) => a + b, 0) };
+      }, [shortages, from, to, hosp]);
+      const hospName = (h) => (ctx.appDb.hospitals || []).find(x => String(x.hospital_id) === String(h))?.hospital_name || h;
+      const money = (v) => toSafeNumber(v).toLocaleString('th-TH', { maximumFractionDigits: 0 });
+      const pct = (v) => (v > 0 ? '+' : '') + v.toFixed(0) + '%';
+      const VERDICT = { base: ['สูตรปัจจุบัน', 'bg-slate-100 text-slate-600'], better: ['ดีกว่า', 'bg-emerald-100 text-emerald-700'], costly: ['ขาดลดลง แต่ค้างคลังเกินเกณฑ์', 'bg-amber-100 text-amber-700'], leaner: ['ขาดเท่าเดิม ค้างคลังน้อยลง', 'bg-sky-100 text-sky-700'], worse: ['ไม่ดีกว่า', 'bg-red-100 text-red-700'] };
+      const hospitals = (ctx.appDb.hospitals || []).slice().sort((a, b) => safeText(a.hospital_name).localeCompare(safeText(b.hospital_name), 'th'));
+      const pairsOf = (drugId) => (sim?.pairs || []).filter(p => p.drugId === drugId).sort((a, b) => (b.F0.so - a.F0.so) || safeText(hospName(a.hospitalId)).localeCompare(safeText(hospName(b.hospitalId)), 'th'));
+      const openDrug = (id) => { setSelDrug(id === selDrug ? '' : id); const ps = pairsOf(id); setSelPair(ps[0] ? ps[0].hospitalId : ''); };
+      const dRows = (sim?.byDrug || []).filter(d => !onlyCyclic || d.cyclicPairs > 0).sort((a, b) => (b.F0.so - a.F0.so) || (b[focus].so - a[focus].so) || a.name.localeCompare(b.name, 'th'));
+      const hRows = (sim?.byHosp || []).slice().sort((a, b) => safeText(hospName(a.hospitalId)).localeCompare(safeText(hospName(b.hospitalId)), 'th'));
+      const exportCsv = () => {
+        if (!sim) return;
+        const head = ['ขาด (ครั้ง)', 'มูลค่าขาด', 'ค้างคลังเฉลี่ย/เดือน (บาท)'];
+        const cols = (r) => SIM_FORMULA_KEYS.flatMap(f => [r[f].so, Math.round(r[f].unmetVal), Math.round(r[f].endVal / Math.max(1, sim.months))]);
+        const fh = SIM_FORMULA_KEYS.flatMap(f => head.map(h => `${f} ${h}`));
+        const rows = tab === 'hosp'
+          ? [['รพ.สต.', 'คู่ยา', 'ยอดเป็นรอบ', 'เดือนที่ประเมิน', ...fh, 'ยาขาดที่บันทึก']].concat(hRows.map(r => [hospName(r.hospitalId), r.pairs, r.cyclicPairs, r.n, ...cols(r), shortBy.h.get(r.hospitalId) || 0]))
+          : tab === 'drug'
+            ? [['รหัส', 'ยา', 'รพ.สต.', 'ยอดเป็นรอบ (แห่ง)', 'เดือนที่ประเมิน', ...fh, 'ยาขาดที่บันทึก']].concat(dRows.map(r => [r.drugId, r.name, r.pairs, r.cyclicPairs, r.n, ...cols(r), shortBy.d.get(r.drugId) || 0]))
+            : [['สูตร', 'คำอธิบาย', 'ขาด (ครั้ง)', 'มูลค่าขาด', 'ค้างคลังเฉลี่ย/เดือน', 'เทียบ F0 ขาด', 'เทียบ F0 ค้างคลัง %', 'ผล']].concat(SIM_FORMULA_KEYS.map(f => { const v = simVerdict(sim.total, f, Number(tol)); return [f, SIM_FORMULAS[f], sim.total[f].so, Math.round(sim.total[f].unmetVal), Math.round(sim.total[f].endVal / Math.max(1, sim.months)), v.soDiff, v.holdPct.toFixed(1), VERDICT[v.kind][0]]; }));
+        downloadCsv(`target_sim_${tab}_${from}_${to}.csv`, rows);
+      };
+      const pair = selDrug ? pairsOf(selDrug).find(p => p.hospitalId === selPair) : null;
+      return (
+        <div className="space-y-4" id="target-sim">
+          <h2 className="text-2xl font-black text-slate-800"><i className="fa-solid fa-flask text-indigo-500 mr-2"></i>จำลองสูตร Target <span className="text-sm font-bold text-slate-400">(ทดลองเท่านั้น ไม่เปลี่ยนสูตรจริง)</span></h2>
+          <div className="flex flex-wrap gap-2 items-center text-sm bg-white border rounded-xl p-3">
+            <span className="font-bold">ประเมินรอบ</span><input id="sim-from" type="month" value={from} onChange={e => setFrom(e.target.value)} className="border rounded-lg px-2 py-1" /><span>ถึง</span><input id="sim-to" type="month" value={to} onChange={e => setTo(e.target.value)} className="border rounded-lg px-2 py-1" />
+            <select id="sim-hosp" value={hosp} onChange={e => { setHosp(e.target.value); setSelDrug(''); }} className="border rounded-lg px-2 py-1"><option value="">ทุก รพ.สต.</option>{hospitals.map(h => <option key={h.hospital_id} value={h.hospital_id}>{h.hospital_name}</option>)}</select>
+            <label className="flex items-center gap-1">z <select id="sim-z" value={z} onChange={e => setZ(e.target.value)} className="border rounded-lg px-1 py-1"><option value="1.28">1.28 (~90%)</option><option value="1.645">1.645 (~95%)</option><option value="2.05">2.05 (~98%)</option></select></label>
+            <label className="flex items-center gap-1">กันชน F2 <input id="sim-buffer" type="number" min="0" value={buffer} onChange={e => setBuffer(e.target.value)} className="border rounded-lg px-1 py-1 w-14" />%</label>
+            <label className="flex items-center gap-1">ค้างคลังเพิ่มได้ไม่เกิน <input id="sim-tol" type="number" min="0" value={tol} onChange={e => setTol(e.target.value)} className="border rounded-lg px-1 py-1 w-14" />%</label>
+            <label className="flex items-center gap-1">สูตรที่เทียบ <select id="sim-focus" value={focus} onChange={e => setFocus(e.target.value)} className="border rounded-lg px-1 py-1">{SIM_FORMULA_KEYS.filter(f => f !== 'F0').map(f => <option key={f} value={f}>{f}</option>)}</select></label>
+          </div>
+          <div className="text-xs text-slate-500 bg-slate-50 border rounded-xl p-3 space-y-1" id="sim-notes">
+            <div>วิธีทดสอบ: ทุกเดือนคิด Target จากยอดใช้ก่อนเดือนนั้น (ประวัติยอดใช้ historical_usages) แล้วเทียบกับยอดใช้จริงของเดือนนั้น — <b>ใช้เกิน Target = ขาด</b> · เหลือ = ค้างคลัง (มูลค่าตามราคาปัจจุบัน) · สมมติได้รับยาครบถึง Target ทุกรอบ ไม่ปัดเต็มแพ็ก ไม่จำกัด Maximum · ไม่รวมวัคซีน · ยาที่ยังไม่มีประวัติ 6 เดือนก่อนหน้า = ไม่ประเมินเดือนนั้น</div>
+            <div>⚠ เดือนที่ยาขาดจริง ยอดใช้ที่บันทึกอาจต่ำกว่าความต้องการจริง · "ยอดเป็นรอบ" ตรวจจากยอด 12 เดือนที่ขึ้นลงซ้ำทุก 2 หรือ 3 เดือน (ใช้ใน F4)</div>
+            {!hists && <div className="font-bold text-indigo-600">กำลังโหลดประวัติยอดใช้...</div>}
+          </div>
+          <div className="flex gap-1">{[['sum', 'สรุปรายสูตร'], ['hosp', 'ราย รพ.สต.'], ['drug', 'รายยา']].map(([k, t]) => <button key={k} id={`sim-tab-${k}`} onClick={() => setTab(k)} className={`px-3 py-1 rounded-lg font-bold text-sm ${tab === k ? 'bg-indigo-600 text-white' : 'bg-slate-100'}`}>{t}</button>)}
+            <button id="sim-csv" onClick={exportCsv} className="ml-auto px-3 py-1 rounded-lg border font-bold text-sm"><i className="fa-solid fa-file-csv mr-1"></i>CSV</button></div>
+          {sim && tab === 'sum' && <div className="space-y-2">
+            <div className="text-sm text-slate-600">ประเมิน {sim.total.pairs.toLocaleString()} คู่ (รพ.สต. × ยา) · {sim.total.n.toLocaleString()} เดือน-รายการ · ยอดเป็นรอบ {sim.total.cyclicPairs.toLocaleString()} คู่ · ยาขาดที่บันทึกในช่วงนี้ {shortBy.n} ครั้ง</div>
+            <div className="bg-white border rounded-2xl overflow-auto"><table className="w-full text-sm" id="sim-table-sum"><thead className="bg-slate-100 text-xs"><tr><th className="p-2 text-left">สูตร</th><th className="p-2 text-right">ขาด (ครั้ง)</th><th className="p-2 text-right">มูลค่าขาด</th><th className="p-2 text-right">ค้างคลังเฉลี่ย/เดือน</th><th className="p-2 text-right">เทียบ F0</th><th className="p-2 text-left">ผล</th></tr></thead>
+              <tbody>{SIM_FORMULA_KEYS.map(f => { const r = sim.total[f]; const v = simVerdict(sim.total, f, Number(tol)); return <tr key={f} className="border-t sim-row" data-f={f}>
+                <td className="p-2"><b>{f}</b> <span className="text-xs text-slate-500">{SIM_FORMULAS[f]}</span></td><td className="p-2 text-right font-bold sim-so">{r.so.toLocaleString()}</td><td className="p-2 text-right">฿{money(r.unmetVal)}</td><td className="p-2 text-right">฿{money(r.endVal / Math.max(1, sim.months))}</td>
+                <td className="p-2 text-right text-xs">{f === 'F0' ? '-' : `ขาด ${v.soDiff > 0 ? '+' : ''}${v.soDiff} · ค้าง ${pct(v.holdPct)}`}</td><td className="p-2"><span className={`px-2 py-0.5 rounded-full text-xs font-bold sim-verdict ${VERDICT[v.kind][1]}`} data-kind={v.kind}>{VERDICT[v.kind][0]}</span></td></tr>; })}</tbody></table></div>
+          </div>}
+          {sim && tab === 'hosp' && <div className="bg-white border rounded-2xl overflow-auto"><table className="w-full text-sm" id="sim-table-hosp"><thead className="bg-slate-100 text-xs"><tr><th className="p-2 text-left">รพ.สต.</th><th className="p-2 text-right">คู่ยา (เป็นรอบ)</th><th className="p-2 text-right">F0 ขาด</th><th className="p-2 text-right">{focus} ขาด</th><th className="p-2 text-right">F0 ค้าง/เดือน</th><th className="p-2 text-right">{focus} ค้าง/เดือน</th><th className="p-2 text-left">ผล {focus}</th><th className="p-2 text-right">ยาขาดที่บันทึก</th></tr></thead>
+            <tbody>{hRows.map(r => { const v = simVerdict(r, focus, Number(tol)); return <tr key={r.hospitalId} className="border-t sim-row" data-id={r.hospitalId}>
+              <td className="p-2 font-semibold">{hospName(r.hospitalId)}</td><td className="p-2 text-right">{r.pairs} ({r.cyclicPairs})</td><td className="p-2 text-right">{r.F0.so}</td><td className="p-2 text-right font-bold">{r[focus].so}</td><td className="p-2 text-right">฿{money(r.F0.endVal / Math.max(1, sim.months))}</td><td className="p-2 text-right">฿{money(r[focus].endVal / Math.max(1, sim.months))}</td>
+              <td className="p-2"><span className={`px-2 py-0.5 rounded-full text-xs font-bold ${VERDICT[v.kind][1]}`}>{VERDICT[v.kind][0]}</span></td><td className="p-2 text-right">{shortBy.h.get(r.hospitalId) || 0}</td></tr>; })}
+              {!hRows.length && <tr><td colSpan="8" className="p-6 text-center text-slate-400">ไม่มีข้อมูล</td></tr>}</tbody></table></div>}
+          {sim && tab === 'drug' && <div className="space-y-2">
+            <label className="text-sm flex items-center gap-2"><input id="sim-only-cyclic" type="checkbox" checked={onlyCyclic} onChange={e => setOnlyCyclic(e.target.checked)} />เฉพาะยาที่ยอดเป็นรอบ</label>
+            <div className="bg-white border rounded-2xl overflow-auto"><table className="w-full text-sm" id="sim-table-drug"><thead className="bg-slate-100 text-xs"><tr><th className="p-2 text-left">ยา (คลิกดูกราฟ)</th><th className="p-2 text-right">รพ.สต. (เป็นรอบ)</th><th className="p-2 text-right">F0 ขาด</th><th className="p-2 text-right">{focus} ขาด</th><th className="p-2 text-right">F0 ค้าง/เดือน</th><th className="p-2 text-right">{focus} ค้าง/เดือน</th><th className="p-2 text-right">ยาขาดที่บันทึก</th></tr></thead>
+              <tbody>{dRows.map(r => <React.Fragment key={r.drugId}><tr className={`border-t sim-row cursor-pointer hover:bg-indigo-50 ${selDrug === r.drugId ? 'bg-indigo-50' : ''}`} data-id={r.drugId} onClick={() => openDrug(r.drugId)}>
+                <td className="p-2 font-semibold">{r.name} <span className="text-[10px] text-slate-400 font-mono">{r.drugId}</span>{r.cyclicPairs > 0 && <span className="ml-1 px-1.5 rounded bg-violet-100 text-violet-700 text-[10px] font-bold sim-cyclic">ยอดเป็นรอบ</span>}</td>
+                <td className="p-2 text-right">{r.pairs} ({r.cyclicPairs})</td><td className="p-2 text-right">{r.F0.so}</td><td className="p-2 text-right font-bold">{r[focus].so}</td><td className="p-2 text-right">฿{money(r.F0.endVal / Math.max(1, sim.months))}</td><td className="p-2 text-right">฿{money(r[focus].endVal / Math.max(1, sim.months))}</td><td className="p-2 text-right">{shortBy.d.get(r.drugId) || 0}</td></tr>
+                {selDrug === r.drugId && <tr><td colSpan="7" className="p-3 bg-slate-50" id="sim-detail">
+                  <div className="flex flex-wrap gap-2 items-center text-sm mb-2"><span className="font-bold">รพ.สต.</span><select id="sim-pair" value={selPair} onChange={e => setSelPair(e.target.value)} className="border rounded-lg px-2 py-1">{pairsOf(r.drugId).map(p => <option key={p.hospitalId} value={p.hospitalId}>{hospName(p.hospitalId)} · F0 ขาด {p.F0.so} · {focus} ขาด {p[focus].so}{p.cyclic ? ` · เป็นรอบ ${p.cycleLag} เดือน` : ''}</option>)}</select></div>
+                  {pair ? <SimChart pair={pair} focus={focus} /> : <div className="text-slate-400 text-sm">เลือก รพ.สต.</div>}
+                </td></tr>}</React.Fragment>)}
+                {!dRows.length && <tr><td colSpan="7" className="p-6 text-center text-slate-400">ไม่มีข้อมูล</td></tr>}</tbody></table></div>
+          </div>}
         </div>
       );
     };
@@ -13161,6 +13289,7 @@ const AdminConfigView = ({ ctx }) => {
               {currentUser?.role === 'admin' && <button onClick={() => requestView('rb301_audit')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='rb301_audit'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-file-circle-check w-6 text-center mr-2"></i> ตรวจไฟล์ รบ.301</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('return_receive')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='return_receive'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-box-open w-6 text-center mr-2"></i> รับคืนยา รพ.สต.</button>}
               {currentUser?.role === 'admin' && <button id="nav-control-report" onClick={() => requestView('control_report')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='control_report'?'bg-indigo-600 text-white shadow-lg shadow-indigo-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-scale-balanced w-6 text-center mr-2"></i> รายงานควบคุมการเบิก</button>}
+              {currentUser?.role === 'admin' && <button id="nav-target-sim" onClick={() => requestView('target_sim')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='target_sim'?'bg-indigo-600 text-white shadow-lg shadow-indigo-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-flask w-6 text-center mr-2"></i> จำลองสูตร Target</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('stock_survey')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='stock_survey'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-clipboard-list w-6 text-center mr-2"></i> สำรวจคงคลัง</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('mr_pool')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='mr_pool'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-boxes-stacked w-6 text-center mr-2"></i> กองMR</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('line_console')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='line_console'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-brands fa-line w-6 text-center mr-2"></i> LINE Console</button>}
@@ -13199,6 +13328,7 @@ const AdminConfigView = ({ ctx }) => {
               {currentView === 'return_receive' && currentUser?.role === 'admin' && <ReturnReceiveView ctx={ctx} />}
               {currentView === 'shortage_log' && ['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <ShortageLogView ctx={ctx} />}
               {currentView === 'control_report' && currentUser?.role === 'admin' && <ControlReportView ctx={ctx} />}
+              {currentView === 'target_sim' && currentUser?.role === 'admin' && <TargetSimView ctx={ctx} />}
               {currentView === 'rb301_audit' && currentUser?.role === 'admin' && <Rb301AuditView ctx={ctx} />}
               {currentView === 'research_export' && currentUser?.role === 'admin' && <ResearchExportView ctx={ctx} />}
               {currentView === 'substock_sync' && currentUser?.role === 'admin' && <SubstockSyncView ctx={ctx} />}

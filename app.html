@@ -251,11 +251,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.42.0"></script>
+  <script src="shared.js?v=6.43.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.42.0';
+      var need = '6.43.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -2061,6 +2061,166 @@ const ReturnDrugView = ({ ctx }) => {
       return <button id="return-pending-badge" onClick={() => ctx.setCurrentView('return_receive')} className="w-full text-left bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-5 py-3 font-bold hover:bg-amber-100"><i className="fa-solid fa-box-open mr-2"></i>ใบคืนยา รพ.สต. รอตรวจรับ <span className="bg-amber-500 text-white rounded-full px-2 py-0.5 ml-1">{n}</span> ใบ — กดเพื่อไปหน้ารับคืนยา</button>;
     };
     // ===== v6.36 3.5 บันทึกยาขาด (รพ.สต. บันทึกของตัวเอง · แอดมินทุกแห่ง) — ห้ามเก็บชื่อ/HN/เลขบัตรผู้ป่วย
+    // ===== v6.43 เฟส E คำนวณยา NCDs (รพ.สต.) =====
+    const NcdCalcView = ({ ctx }) => {
+      const isAdmin = normalizeUserRole(ctx.currentUser?.role) === 'admin';
+      const today = new Date();
+      const rp = today.getDate() >= 20 ? getNextCalendarPeriod(today.getMonth() + 1, today.getFullYear()) : { month: today.getMonth() + 1, year: today.getFullYear() };
+      const nowRoundKey = getYearMonthKey(rp.month, rp.year);
+      const [hospId, setHospId] = useState(isAdmin ? (ctx.appDb.hospitals?.[0]?.hospital_id || '') : String(ctx.currentUser?.hospital_id || ''));
+      const [tMonth, setTMonth] = useState(rp.month);
+      const [tYear, setTYear] = useState(rp.year);
+      const [docData, setDocData] = useState(null);
+      const [appts, setAppts] = useState({});
+      const [dirty, setDirty] = useState(false);
+      const [timing, setTiming] = useState('now');
+      const [excluded, setExcluded] = useState({});
+      const [saving, setSaving] = useState(false);
+      const targetKey = getYearMonthKey(Number(tMonth), Number(tYear));
+      const monthKeys = useMemo(() => { const out = []; for (let i = -6; i <= 0; i++) out.push(ncdShiftKey(targetKey, i)); return out; }, [targetKey]);
+      const ref = hospId ? db.collection('ncd_appointments').doc(String(hospId)) : null;
+
+      useEffect(() => {
+        let alive = true; setDocData(null); setAppts({}); setDirty(false);
+        if (!ref) return;
+        ref.get().then(sn => { if (!alive) return; const d = sn.exists ? sn.data() : {}; setDocData(d); setAppts({ ...(d.months || {}) });
+          if (d.plan && d.plan.timing) setTiming(d.plan.timing); }).catch(() => { if (alive) setDocData({}); });
+        return () => { alive = false; };
+      }, [hospId]);
+
+      const rows = useMemo(() => {
+        const drugs = (ctx.appDb.drugs || []).filter(d => String(d.type) === NCD_TYPE_ID && String(d.status || 'Active') !== 'Inactive');
+        return drugs.map(d => {
+          const id = String(d.drug_id);
+          const par = ctx.findPar ? ctx.findPar(hospId, id) : (ctx.appDb.parLevels || []).find(p => String(p.hospital_id) === String(hospId) && String(p.drug_id) === id);
+          const hist = (ctx.appDb.historicalUsages || []).find(h => String(h.hospital_id) === String(hospId) && String(h.drug_id) === id);
+          if (!par && !hist) return null;
+          const bal = ctx.findBalance(hospId, id);
+          const pack = safePackSize(d.pack_size);
+          const c = ncdCalcDrug({ history: hist?.history || {}, appts, targetKey, stock: bal ? toNonNegativeNumber(bal.excess_balance) : 0, packSize: pack });
+          return { id, name: d.drug_name, unit: ctx.findUnitName(d), pack, loc: safeText(d.invs_location), ...c };
+        }).filter(Boolean).sort((a, b) => String(a.name).localeCompare(String(b.name), 'th'));
+      }, [ctx.appDb, hospId, appts, targetKey]);
+
+      const applyKey = ncdApplyKey(timing, targetKey, nowRoundKey);
+      const chosen = rows.filter(r => r.order > 0 && !excluded[r.id]);
+      const stamp = () => ({ updated_at: firebase.firestore.FieldValue.serverTimestamp(), updated_by_uid: ctx.currentUser?.uid || '', updated_by_name: ctx.currentUser?.name || '' });
+
+      const saveAppts = async () => {
+        if (!ref) return;
+        setSaving(true);
+        try {
+          const months = {}; Object.keys(appts).forEach(k => { const v = String(appts[k] ?? '').trim(); if (v !== '') months[k] = toNonNegativeInt(v); });
+          await ref.set({ hospitalId: String(hospId), months, ...stamp() }, { merge: true });
+          await writeAuditLog(ctx.currentUser, 'NCD_APPOINTMENTS_SAVE', 'ncd_appointments', String(hospId), { months });
+          setDocData(d => ({ ...(d || {}), months })); setDirty(false);
+          ctx.showToast('บันทึกจำนวนนัดแล้ว');
+        } catch (e) { ctx.showToast('บันทึกไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+        finally { setSaving(false); }
+      };
+
+      const savePlan = async () => {
+        if (!ref) return;
+        if (dirty) return ctx.showToast('กรุณาบันทึกจำนวนนัดก่อน', 'error');
+        if (!chosen.length) return ctx.showToast('ไม่มีรายการที่ต้องเบิกเพิ่ม', 'error');
+        setSaving(true);
+        try {
+          const items = {};
+          chosen.forEach(r => { items[r.id] = { qty: r.order, need: r.need, stock: r.stock, rate: Math.round(r.rate * 1000) / 1000, buffer: Math.round(r.buffer * 1000) / 1000, rate_source: r.rateSource }; });
+          const plan = { target_key: targetKey, apply_key: applyKey, timing, appts_target: toNonNegativeInt(appts[targetKey]), items, status: 'Ready', saved_at: new Date().toISOString(), saved_by_name: ctx.currentUser?.name || '' };
+          await ref.set({ hospitalId: String(hospId), months: docData?.months || {}, plan, ...stamp() });
+          await writeAuditLog(ctx.currentUser, 'NCD_PLAN_SAVE', 'ncd_appointments', String(hospId), { target_key: targetKey, apply_key: applyKey, n: chosen.length });
+          setDocData(d => ({ ...(d || {}), plan }));
+          ctx.showToast(`บันทึกผลคำนวณแล้ว ${chosen.length} รายการ → ไปกด "ใส่ยอด NCDs" ในใบเบิกรอบ ${ncdRoundLabel(applyKey)}`);
+        } catch (e) { ctx.showToast('บันทึกไม่สำเร็จ: ' + (e?.message || e), 'error'); }
+        finally { setSaving(false); }
+      };
+
+      const pct = (v) => (v * 100).toFixed(0) + '%';
+      const plan = docData?.plan;
+      return (
+        <div className="space-y-4 animate-fade-in" id="ncd-calc">
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-100 p-5 space-y-3">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-800"><i className="fa-solid fa-heart-pulse text-rose-600 mr-2"></i> คำนวณยา NCDs</h2>
+                <p className="text-slate-500 text-sm mt-1">ผู้ป่วยนัดครบรอบทุก 3 เดือน → ใช้ยอดใช้เมื่อ 3 เดือนก่อน ÷ จำนวนนัดเดือนนั้น = ยาต่อคนนัด แล้วคูณจำนวนนัดเดือนเป้า</p>
+              </div>
+              <div className="flex flex-wrap gap-2 items-center">
+                {isAdmin && <select id="ncd-hosp" value={hospId} onChange={e => setHospId(e.target.value)} className="border-2 border-rose-300 rounded-lg p-2 font-bold">{HospitalOptions({ hospitals: ctx.appDb.hospitals })}</select>}
+                <span className="text-sm font-bold text-slate-600">เดือนนัด (เป้า)</span>
+                <select id="ncd-month" value={tMonth} onChange={e => setTMonth(Number(e.target.value))} className="border rounded-lg p-2 font-bold">{MonthOptions()}</select>
+                <select id="ncd-year" value={tYear} onChange={e => setTYear(Number(e.target.value))} className="border rounded-lg p-2 font-bold">{YearOptions()}</select>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 p-3">
+              <div className="font-bold text-slate-700 text-sm mb-2">จำนวนผู้ป่วยนัด NCDs (คน · รวมทุกโรค) รายเดือน</div>
+              <div className="flex flex-wrap gap-2" id="ncd-appts">
+                {monthKeys.map(k => (
+                  <label key={k} className={`flex flex-col text-xs font-bold rounded-lg border p-2 ${k === targetKey ? 'border-rose-400 bg-rose-50' : k === ncdShiftKey(targetKey, -3) ? 'border-amber-400 bg-amber-50' : 'border-slate-200'}`}>
+                    <span>{ncdKeyLabel(k)}{k === targetKey ? ' (เป้า)' : k === ncdShiftKey(targetKey, -3) ? ' (ฐาน)' : ''}</span>
+                    <input type="number" min="0" data-k={k} className="ncd-appt w-24 border rounded p-1 mt-1 text-right text-sm" value={appts[k] ?? ''}
+                      onChange={e => { setAppts(a => ({ ...a, [k]: e.target.value })); setDirty(true); }} />
+                  </label>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-3 mt-2">
+                <button id="ncd-appt-save" onClick={saveAppts} disabled={saving || !dirty} className="bg-slate-800 text-white px-4 py-2 rounded-lg font-bold disabled:bg-slate-300">บันทึกจำนวนนัด</button>
+                {dirty && <span className="text-xs font-bold text-amber-700">ยังไม่ได้บันทึก</span>}
+                <span className="text-[11px] text-slate-500">ยอดใช้รายเดือนจากใบเบิก รบ.301 ที่อนุมัติแล้ว · เผื่อ = ความผันผวนของอัตราใช้ 6 เดือนก่อน (ต่ำสุด {pct(NCD_BUFFER_MIN)} สูงสุด {pct(NCD_BUFFER_MAX)})</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-sm">
+              <span className="font-bold text-slate-700">เบิกเมื่อไร</span>
+              <label className="flex items-center gap-1"><input type="radio" id="ncd-timing-now" checked={timing === 'now'} onChange={() => setTiming('now')} /> เบิกตอนนี้ (รอบ {ncdRoundLabel(nowRoundKey)})</label>
+              <label className="flex items-center gap-1"><input type="radio" id="ncd-timing-before" checked={timing === 'before'} onChange={() => setTiming('before')} /> เบิกก่อนเดือนนัด (รอบ {ncdRoundLabel(targetKey)})</label>
+              {timing === 'before' && applyKey === nowRoundKey && <span className="text-xs text-slate-500">เดือนนัดคือรอบนี้อยู่แล้ว</span>}
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-100 p-4 overflow-x-auto">
+            <table className="w-full text-xs border-collapse" id="ncd-table">
+              <thead className="bg-slate-50">
+                <tr>
+                  <th className="p-2 border-b">ใช้</th><th className="p-2 border-b text-left">ยา</th>
+                  <th className="p-2 border-b">ยอดใช้ {ncdKeyLabel(ncdShiftKey(targetKey, -3))}</th>
+                  <th className="p-2 border-b">นัดเดือนฐาน</th><th className="p-2 border-b">ยา/คนนัด</th><th className="p-2 border-b">เผื่อ</th>
+                  <th className="p-2 border-b">นัด {ncdKeyLabel(targetKey)}</th><th className="p-2 border-b">ต้องมี</th>
+                  <th className="p-2 border-b">คงเหลือ</th><th className="p-2 border-b bg-rose-50">ควรเบิก</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map(r => (
+                  <tr key={r.id} className={`border-b ${excluded[r.id] ? 'opacity-40' : ''}`} data-drug={r.id}>
+                    <td className="p-2 text-center"><input type="checkbox" checked={!excluded[r.id]} onChange={() => setExcluded(x => ({ ...x, [r.id]: !x[r.id] }))} /></td>
+                    <td className="p-2 font-bold">{r.name}<div className="text-[10px] text-slate-400 font-normal">{r.unit} · บรรจุ {r.pack}</div></td>
+                    <td className="p-2 text-center">{r.baseUsage === null ? '-' : formatQty(r.baseUsage, r.pack)}</td>
+                    <td className="p-2 text-center">{r.baseAppts || '-'}</td>
+                    <td className="p-2 text-center">{r.rateSource === 'none' ? <span className="text-slate-400">ไม่มีข้อมูล</span> : <>{r.rate.toFixed(1)}{r.rateSource === 'mean' && <div className="text-[10px] text-amber-600">เฉลี่ย {r.rates.length} เดือน</div>}</>}</td>
+                    <td className="p-2 text-center">{pct(r.buffer)}</td>
+                    <td className="p-2 text-center">{r.apptT || '-'}</td>
+                    <td className="p-2 text-center">{formatQty(r.need, r.pack)}</td>
+                    <td className="p-2 text-center">{formatQty(r.stock, r.pack)}</td>
+                    <td className="p-2 text-center font-black text-rose-700 bg-rose-50 ncd-order">{r.order > 0 ? formatQty(r.order, r.pack) : '-'}</td>
+                  </tr>
+                ))}
+                {!rows.length && <tr><td colSpan="10" className="p-6 text-center text-slate-400">ไม่มียาหมวด NCDs ในรายการของ รพ.สต. นี้</td></tr>}
+              </tbody>
+            </table>
+            <div className="flex flex-wrap items-center gap-3 mt-3">
+              <button id="ncd-plan-save" onClick={savePlan} disabled={saving || !chosen.length} className="bg-rose-600 text-white px-5 py-2.5 rounded-xl font-bold disabled:bg-slate-300">
+                <i className="fa-solid fa-paper-plane mr-1"></i> ส่งเข้าใบเบิกรอบ {ncdRoundLabel(applyKey)} ({chosen.length} รายการ)
+              </button>
+              <span className="text-[11px] text-slate-500">ในใบเบิก ยอดจ่าย = ค่าที่มากกว่าระหว่างยอดแนะนำปกติกับยอดนี้ (ไม่บวกซ้อน) · ส่วนที่เกินยอดแนะนำนับเป็น "นัดล่วงหน้า/ออกหน่วย" อัตโนมัติ</span>
+            </div>
+            {plan && plan.items && <div id="ncd-plan-status" className="mt-2 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">ผลคำนวณที่บันทึกไว้: เดือนนัด {ncdKeyLabel(plan.target_key)} · {Object.keys(plan.items).length} รายการ · ใช้กับใบเบิกรอบ {ncdRoundLabel(plan.apply_key)}{plan.used_req_id ? ' · ใส่ในใบ ' + plan.used_req_id + ' แล้ว' : ''}</div>}
+          </div>
+        </div>
+      );
+    };
+
     const ShortageLogView = ({ ctx }) => {
       const isAdmin = ctx.currentUser.role === 'admin';
       const myHosp = String(ctx.currentUser.hospital_id || '');
@@ -4403,6 +4563,37 @@ const CreateReqView = ({ ctx, round = null }) => {
         const missing = [...ncdsByDrug.keys()].filter(id => !items.some(i => String(i.drugId) === id)).length;
         ctx.showToast(`ปรับยอดผู้ป่วยออกหน่วย ${ncdsDatesLabel} แล้ว${missing ? ` · ยา ${missing} รายการยังไม่อยู่ในใบเบิก (เพิ่มเองได้ที่ "เพิ่มรายการยา")` : ''}`);
       };
+      // v6.43 ผลคำนวณยา NCDs (เมนูคำนวณยา NCDs) สำหรับรอบนี้
+      const [ncdPlan, setNcdPlan] = useState(null);
+      useEffect(() => {
+        let alive = true; if (!hospId) return;
+        db.collection('ncd_appointments').doc(String(hospId)).get().then(sn => { if (alive) setNcdPlan(sn.exists ? (sn.data().plan || null) : null); }).catch(() => {});
+        return () => { alive = false; };
+      }, [hospId]);
+      const ncdPlanForRound = ncdPlan && ncdPlan.items && String(ncdPlan.apply_key) === getYearMonthKey(currentMonth, currentYear) ? ncdPlan : null;
+      const ncdPlanApplied = items.filter(i => i.ncdsPlanKey).length;
+      const applyNcdPlan = () => {
+        if (!ncdPlanForRound) return;
+        const plan = ncdPlanForRound; let applied = 0;
+        setWorkingItems(prev => prev.map(item => {
+          const p = plan.items[String(item.drugId)];
+          if (!p || item.isDiscontinued || String(item.type) === '6') return item;
+          applied++;
+          const base = recalcWorkingItem(item, { manualQtyOverride: false });
+          const fin = ncdPlanFinalQty(base.systemSuggestedQty, p.qty);
+          const extra = Math.max(0, fin - toNonNegativeNumber(base.systemSuggestedQty));
+          const next = fin > toNonNegativeNumber(base.systemSuggestedQty) ? recalcWorkingItem(base, { finalRequestedQty: fin, manualQtyOverride: true }) : base;
+          return { ...next, ...(extra > 0 ? { ncdsOutreachQty: extra, ncdsOutreachDates: [], ncdsOutreachPatients: toNonNegativeNumber(plan.appts_target) } : {}), ncdsPlanKey: plan.target_key, ncdsPlanQty: toNonNegativeNumber(p.qty) };
+        }));
+        const missing = Object.keys(plan.items).filter(id => !items.some(i => String(i.drugId) === id)).length;
+        markDirty && markDirty();
+        ctx.showToast(`ใส่ยอดคำนวณ NCDs เดือนนัด ${ncdKeyLabel(plan.target_key)} แล้ว${missing ? ` · ยา ${missing} รายการยังไม่อยู่ในใบ (เพิ่มเองได้)` : ''}`);
+      };
+      const clearNcdPlan = () => setWorkingItems(prev => prev.map(item => {
+        if (!item.ncdsPlanKey) return item;
+        const { ncdsOutreachQty, ncdsOutreachDates, ncdsOutreachPatients, ncdsPlanKey, ncdsPlanQty, ...rest } = item;
+        return recalcWorkingItem(rest, { manualQtyOverride: false });
+      }));
       const clearNcdsOutreach = () => setWorkingItems(prev => prev.map(item => {
         if (!toNonNegativeNumber(item.ncdsOutreachQty)) return item;
         const { ncdsOutreachQty, ncdsOutreachDates, ncdsOutreachPatients, ...rest } = item;
@@ -4717,6 +4908,7 @@ const CreateReqView = ({ ctx, round = null }) => {
                 systemSuggestedQty: toNonNegativeNumber(item.systemSuggestedQty), currentSuggestedQty: toNonNegativeNumber(item.currentSuggestedQty ?? item.systemSuggestedQty), finalRequestedQty: toNonNegativeNumber(item.finalRequestedQty ?? item.dispenseQty), manualQtyOverride: !!item.manualQtyOverride,
                 maximumApplied: !!item.maximumApplied, maximumBeforeQty: toNonNegativeNumber(item.maximumBeforeQty),
                 ...(toNonNegativeNumber(item.ncdsOutreachQty) > 0 ? { ncdsOutreachQty: toNonNegativeNumber(item.ncdsOutreachQty), ncdsOutreachDates: Array.isArray(item.ncdsOutreachDates) ? item.ncdsOutreachDates.map(String) : [], ncdsOutreachPatients: toNonNegativeNumber(item.ncdsOutreachPatients) } : {}),
+                ...(item.ncdsPlanKey ? { ncdsPlanKey: String(item.ncdsPlanKey), ncdsPlanQty: toNonNegativeNumber(item.ncdsPlanQty) } : {}),
                 ...(item.actualStockFromInitial && item.actualStockTouched ? { actualStockFromInitial: true, initialCountYmd: safeText(item.initialCountYmd) } : {}),
                 ...(item.emergencyOnlyAdded ? { emergencyOnlyAdded: true } : {})
               };
@@ -5283,6 +5475,14 @@ return ctx.editReqId || savedNewIdRef.current || buildRequisitionId(hospId, curr
 
             {(priceChangedItems.length > 0 || packChangedItems.length > 0) && <div className="no-print mb-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900"><div className="font-black"><i className="fa-solid fa-triangle-exclamation mr-2"></i>ข้อมูล INVS ต่างจากใบเบิกครั้งก่อน</div><div className="mt-1 flex flex-wrap gap-x-4 gap-y-1"><span>ราคาเปลี่ยน <b>{priceChangedItems.length}</b> รายการ</span><span>Pack เปลี่ยน <b>{packChangedItems.length}</b> รายการ</span></div><div className="mt-1 text-amber-700">เป็นการแจ้งเตือนเท่านั้น ระบบใช้ราคาและ Pack ปัจจุบันจาก INVS และไม่ขัดขวางการส่งใบเบิก</div></div>}
 
+            {ncdPlanForRound && (
+              <div id="ncd-plan-banner" className="no-print mb-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900 flex flex-wrap items-center gap-3">
+                <span><i className="fa-solid fa-heart-pulse mr-2"></i>มีผลคำนวณยา NCDs เดือนนัด <b>{ncdKeyLabel(ncdPlanForRound.target_key)}</b> · {Object.keys(ncdPlanForRound.items).length} รายการ (ยอดจ่าย = ค่าที่มากกว่าระหว่างยอดแนะนำกับยอดคำนวณ)</span>
+                {ncdPlanApplied
+                  ? <><span className="font-bold">ใส่แล้ว {ncdPlanApplied} รายการ</span><button type="button" id="ncd-plan-clear" onClick={clearNcdPlan} className="px-3 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 font-bold">ยกเลิก</button></>
+                  : <button type="button" id="ncd-plan-apply" onClick={applyNcdPlan} className="px-3 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700">ใส่ยอด NCDs</button>}
+              </div>
+            )}
             {ncdsEligible.length > 0 && (
               <div className="no-print mb-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs text-emerald-900 flex flex-wrap items-center gap-3">
                 <span><i className="fa-solid fa-people-group mr-2"></i>มีผู้ป่วย NCDs นัดออกหน่วย รอบวันที่ <b>{ncdsDatesLabel}</b> · ยา {ncdsByDrug.size} รายการ (หมวดยาโรคเรื้อรัง)</span>
@@ -13968,6 +14168,7 @@ const AdminConfigView = ({ ctx }) => {
               <button onClick={() => requestView('drug_history')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='drug_history'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-chart-line w-6 text-center mr-2"></i> ประวัติการใช้ยา</button>
               {['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <button onClick={() => requestView('my_stock')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='my_stock'?'bg-emerald-600 text-white shadow-lg shadow-emerald-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-boxes-stacked w-6 text-center mr-2"></i> {normalizeUserRole(currentUser?.role)==='admin'?'คลังยา รพ.สต.':'ชั้นยาของฉัน'}</button>}
               {['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <button onClick={() => requestView('emergency_req')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='emergency_req'?'bg-red-600 text-white shadow-lg shadow-red-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-truck-medical w-6 text-center mr-2"></i> เบิกยาฉุกเฉิน (ใบ ฉ)</button>}
+              {['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <button id="nav-ncd-calc" onClick={() => requestView('ncd_calc')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='ncd_calc'?'bg-rose-600 text-white shadow-lg shadow-rose-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-heart-pulse w-6 text-center mr-2"></i> คำนวณยา NCDs</button>}
               {['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <button id="nav-shortage" onClick={() => requestView('shortage_log')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='shortage_log'?'bg-rose-600 text-white shadow-lg shadow-rose-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-triangle-exclamation w-6 text-center mr-2"></i> บันทึกยาขาด</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('internal_queue')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='internal_queue'?'bg-teal-600 text-white shadow-lg shadow-teal-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-list-ol w-6 text-center mr-2"></i> คิวใบเบิกภายใน รพ.{appDb.internalPendingCount ? <span className="ml-auto text-[11px] bg-amber-400 text-slate-900 rounded-full px-2 py-0.5">{appDb.internalPendingCount}</span> : null}</button>}
               {currentUser?.role === 'admin' && <button onClick={() => requestView('alloc_board')} className={`w-full text-left p-4 rounded-xl font-bold transition flex items-center ${currentView==='alloc_board'?'bg-teal-600 text-white shadow-lg shadow-teal-900/50':'hover:bg-slate-800 text-slate-300'}`}><i className="fa-solid fa-scale-balanced w-6 text-center mr-2"></i> กระดานจัดสรรยา</button>}
@@ -14019,6 +14220,7 @@ const AdminConfigView = ({ ctx }) => {
               {currentView === 'stock_survey' && currentUser?.role === 'admin' && <StockSurveyView ctx={ctx} />}
               {currentView === 'return_receive' && currentUser?.role === 'admin' && <ReturnReceiveView ctx={ctx} />}
               {currentView === 'shortage_log' && ['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <ShortageLogView ctx={ctx} />}
+              {currentView === 'ncd_calc' && ['hospital','admin'].includes(normalizeUserRole(currentUser?.role)) && <NcdCalcView ctx={ctx} />}
               {currentView === 'control_report' && currentUser?.role === 'admin' && <ControlReportView ctx={ctx} />}
               {currentView === 'target_sim' && currentUser?.role === 'admin' && <TargetSimView ctx={ctx} />}
               {currentView === 'rb301_audit' && currentUser?.role === 'admin' && <Rb301AuditView ctx={ctx} />}

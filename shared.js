@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.42.0';
+const APP_VERSION = '6.43.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -2814,3 +2814,49 @@ const rxNotifyAdmin = (collection, id) => {
       .catch(e => console.warn('admin notify:', e && e.message));
   } catch (e) { console.warn('admin notify:', e && e.message); }
 };
+
+// ===== v6.43 เฟส E คำนวณยา NCDs (รพ.สต.) =====
+// อัตราใช้ต่อคนนัด = ยอดใช้เดือนฐาน (ย้อน 3 เดือนจากเดือนเป้า = ผู้ป่วยกลุ่มเดียวกันครบรอบ 3 เดือน) ÷ จำนวนนัดเดือนนั้น
+// ยอดที่ต้องมี = นัดเดือนเป้า × อัตรา × (1 + เผื่อ) · เผื่อ = ความผันผวนของอัตรา (CV) 6 เดือนก่อน ต่ำสุด 10% สูงสุด 50%
+// ควรเบิก = ต้องมี − คงเหลือ (ยอดนับ/ระบบ) ปัดขึ้นเต็มแพ็ก
+const NCD_TYPE_ID = '25';
+const NCD_BUFFER_MIN = 0.10;
+const NCD_BUFFER_MAX = 0.50;
+const ncdShiftKey = (key, d) => {
+  const p = String(key || '').split('-'); const t = Number(p[0]) * 12 + (Number(p[1]) - 1) + Number(d || 0);
+  return Math.floor(t / 12) + '-' + String((t % 12) + 1).padStart(2, '0');
+};
+const ncdKeyLabel = (key) => { const p = String(key || '').split('-'); return (THAI_MONTHS[Number(p[1]) - 1] || '') + ' ' + (Number(p[0]) + 543); };
+const ncdCalcDrug = (o) => {
+  o = o || {}; const hist = o.history || {}; const appts = o.appts || {}; const T = o.targetKey;
+  // historical_usages ใช้ key = เดือนรอบเบิก M ซึ่งเป็นยอดใช้ รบ.301 ช่วง 21 (M−2) – 20 (M−1) ≈ ยอดใช้เดือน M−1 → ยอดใช้เดือน k = history[k+1]
+  const usageOf = (k) => hist[ncdShiftKey(k, o.histShift === undefined ? 1 : o.histShift)];
+  const rateOf = (k) => {
+    const n = toNonNegativeNumber(appts[k]); const u = usageOf(k);
+    if (!(n > 0) || u === undefined || u === null || u === '') return null;
+    return toNonNegativeNumber(u) / n;
+  };
+  const baseKey = ncdShiftKey(T, -3);
+  const rates = [];
+  for (let i = 6; i >= 1; i--) { const k = ncdShiftKey(T, -i); const r = rateOf(k); if (r !== null) rates.push({ key: k, rate: r }); }
+  const base = rateOf(baseKey);
+  const mean = rates.length ? rates.reduce((s, x) => s + x.rate, 0) / rates.length : 0;
+  const rate = base !== null ? base : mean;
+  let cv = 0;
+  if (rates.length >= 2 && mean > 0) cv = Math.sqrt(rates.reduce((s, x) => s + Math.pow(x.rate - mean, 2), 0) / (rates.length - 1)) / mean;
+  const buffer = Math.min(NCD_BUFFER_MAX, Math.max(NCD_BUFFER_MIN, cv));
+  const apptT = toNonNegativeNumber(appts[T]);
+  const need = Math.ceil(apptT * rate * (1 + buffer) - 1e-9);
+  const pack = safePackSize(o.packSize);
+  const stock = toNonNegativeNumber(o.stock);
+  const order = Math.ceil(Math.max(0, need - stock) / pack - 1e-9) * pack;
+  const bu = usageOf(baseKey);
+  return { baseKey: baseKey, baseUsage: bu === undefined || bu === null || bu === '' ? null : toNonNegativeNumber(bu), baseAppts: toNonNegativeNumber(appts[baseKey]),
+    rateSource: base !== null ? 'base' : (rates.length ? 'mean' : 'none'), rate: rate, rates: rates, cv: cv, buffer: buffer,
+    apptT: apptT, need: need, stock: stock, order: order };
+};
+// รอบที่ควรเบิก: now = รอบปัจจุบัน (ค่าเริ่มต้น) · before = รอบของเดือนนัด (ทำใบวันที่ 20–31 ของเดือนก่อนนัด)
+const ncdApplyKey = (timing, targetKey, nowRoundKey) => timing === 'before' && String(targetKey) > String(nowRoundKey) ? String(targetKey) : String(nowRoundKey);
+// ส่งเข้าใบเบิก: จ่าย = max(ยอดแนะนำ VMI, ยอดคำนวณ NCDs) — ไม่บวกซ้อน · ส่วนเกินนับเป็น "นัดล่วงหน้า/ออกหน่วย" อัตโนมัติ
+const ncdPlanFinalQty = (suggested, planQty) => Math.max(toNonNegativeNumber(suggested), toNonNegativeNumber(planQty));
+const ncdRoundLabel = (key) => formatBillRound({ month: Number(String(key).slice(5, 7)), year: Number(String(key).slice(0, 4)) }, []);

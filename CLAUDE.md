@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.42.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.43.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -12,7 +12,7 @@
   - `internal.html` หน่วยงานใน รพ. + ห้องยา (PharmacyReqView: ดึงยอดใช้ HOSxP, ประมาณการ, พิมพ์ใบเบิก, Draft "รอส่ง")
   - `shared.js` JS ล้วน (ไม่มี JSX) — utils, calcPharmacySuggestion, buildInternalReqFormHtml (ใบพิมพ์), Firestore read-saver (IndexedDB cache + delta sync, tombstones, app_meta epoch, write hooks)
   - HTML ใช้ React 18 + Babel in-page (`<script type="text/babel">`)
-- `firebase/` — firestore.rules (v6.39), firestore.indexes.json
+- `firebase/` — firestore.rules (v6.43), firestore.indexes.json
 - `api/line-webhook.js` — Vercel function (Node, ไม่มี dependency) env: LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN, LINE_BOT_ID, FIREBASE_SERVICE_ACCOUNT, LINE_MONTHLY_LIMIT
 - `bridge/SaweeRefill/` — PHP Bridge/CLI (มีเฉพาะไฟล์ที่เคยแก้) ติดตั้งจริงที่ `C:\SaweeRefill\` (public/ cli/ tools/ private/ logs/ cache/)
   - `C:\xampp\htdocs\SaweeRefill\invs_api.php` เป็นไฟล์จิ๋ว `require 'C:\\SaweeRefill\\public\\invs_api.php';`
@@ -396,3 +396,13 @@
   - แก้ได้ทุกช่อง (`VacPen` ไอคอน ✎ ไม่พิมพ์) · ปุ่มซ่อน/แสดงรายแถว (ซ่อน = ไม่พิมพ์) · ค่าประจำ รพ.สต. = ใบล่าสุดของ รพ.สต. (`vaccinePrevDoc` + `vaccineSignersFor`, ไม่ยกวันที่) — ไม่ต้องแก้ rules
 - ผลเดือนที่ผ่านมา: ยอดคงเหลือยกมาที่คาด = ยกมา + ที่ขอเบิก (ใบเดือนก่อน รุ่นเดียวกัน) − ที่เปิดใช้ (`vaccineCarrySuggest`) แสดง ≈ ในช่อง (ไม่พิมพ์) + ปุ่ม `#vac-fill-carry` เติมให้ แก้ได้
 - tests/v642.js
+
+## v6.43 เฟส E คำนวณยา NCDs (รพ.สต. + แอดมิน)
+- เมนู "คำนวณยา NCDs" (`NcdCalcView` `#ncd-calc`, nav `#nav-ncd-calc`) · ยาหมวด 25 (`NCD_TYPE_ID`) ที่อยู่ใน config_par หรือมีประวัติยอดใช้
+- จำนวนนัด NCDs (คน รวมทุกโรค) กรอกเองรายเดือน 6 เดือนก่อน + เดือนเป้า (`.ncd-appt`, `#ncd-appt-save`) → `ncd_appointments/{hospitalId}` {hospitalId, months{'YYYY-MM':n}, plan, updated_*}
+- สูตร (`ncdCalcDrug`, shared.js): ยอดใช้เดือน k = `historical_usages.history[k+1]` (key = เดือนรอบเบิก) · อัตรา = ยอดใช้เดือนฐาน (เป้า−3) ÷ นัดเดือนนั้น (ไม่มี = เฉลี่ยเดือนที่มี) · เผื่อ = CV ของอัตรา 6 เดือนก่อน ต่ำสุด 10% สูงสุด 50% · ต้องมี = นัดเดือนเป้า × อัตรา × (1+เผื่อ) · ควรเบิก = ต้องมี − คงเหลือ (current_excess = ยอดนับ/ระบบ) ปัดขึ้นเต็มแพ็ก
+- เบิกเมื่อไร: `#ncd-timing-now` เบิกตอนนี้ (ค่าเริ่มต้น = รอบปัจจุบัน) / `#ncd-timing-before` เบิกก่อนเดือนนัด (รอบของเดือนนัด) → `ncdApplyKey`
+- `#ncd-plan-save` บันทึก `plan` {target_key, apply_key, timing, appts_target, items{drugId:{qty,need,stock,rate,buffer}}} · audit NCD_APPOINTMENTS_SAVE / NCD_PLAN_SAVE
+- ใบเบิกรอบ apply_key (CreateReqView) แถบ `#ncd-plan-banner` → `#ncd-plan-apply` ยอดจ่าย = max(ยอดแนะนำ, ยอดคำนวณ) (`ncdPlanFinalQty` ไม่บวกซ้อน) · ส่วนเกิน = `ncdsOutreachQty` → เหตุผลขอเกิน outreach อัตโนมัติ · item `ncdsPlanKey/ncdsPlanQty` · `#ncd-plan-clear` ยกเลิก
+- rules v6.43: `ncd_appointments` อ่าน/เขียน = แอดมิน/รพ.สต. ของตัวเอง (hasOnly ฟิลด์ข้างบน) · ลบ = แอดมิน
+- tests/v643.js

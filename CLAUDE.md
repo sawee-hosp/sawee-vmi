@@ -1,4 +1,4 @@
-# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.43.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
+# Sawee Rxfill — ระบบเบิกยา รพ.สวี (v6.44.0 · Bridge v2.17.0 · sync_virtual_stock 1.4.0)
 
 ผู้ใช้เป็นเภสัชกร รพ.สวี สื่อสารภาษาไทย ตอบเป็นภาษาไทย
 **ไฟล์ที่ต้องติดตั้งนอก GitHub/Vercel** (Bridge PHP, firestore.rules ฯลฯ) ให้ส่งแยกเป็นไฟล์แนบ (SendUserFile) ทุกครั้งที่แก้ พร้อมบอกตำแหน่งที่ต้องวาง
@@ -406,3 +406,12 @@
 - ใบเบิกรอบ apply_key (CreateReqView) แถบ `#ncd-plan-banner` → `#ncd-plan-apply` ยอดจ่าย = max(ยอดแนะนำ, ยอดคำนวณ) (`ncdPlanFinalQty` ไม่บวกซ้อน) · ส่วนเกิน = `ncdsOutreachQty` → เหตุผลขอเกิน outreach อัตโนมัติ · item `ncdsPlanKey/ncdsPlanQty` · `#ncd-plan-clear` ยกเลิก
 - rules v6.43: `ncd_appointments` อ่าน/เขียน = แอดมิน/รพ.สต. ของตัวเอง (hasOnly ฟิลด์ข้างบน) · ลบ = แอดมิน
 - tests/v643.js
+
+## v6.44 ใบเบิกห้องยา 3 ส่วน (PharmacyReqView)
+- shared.js `phSectionOf(type, drugTypes)` → `usage` ตามยอดใช้ · `project` หมวด 5 · `supply` หมวด 32 หรือชื่อหมวดมีคำว่า "เวชภัณฑ์" (`phIsSupplyType`) · item `ph_section`
+- **ยาโครงการ (หมวด 5)** อยู่ในใบเป็นค่าเริ่มต้น (localStorage ใหม่ `rxfill_ph_hide_types2` ค่าเริ่มต้นซ่อนเฉพาะวัคซีน) · แนะนำ = ยอดจ่ายผู้ป่วยในช่วงยอดใช้ (OPD+IPD × ตัวคูณ ปัดขึ้นหน่วยย่อย) ไม่คิดเป้า/สำรอง/แพ็ค/หน่วยสะดวก · จำกัดตามคงคลัง INVS
+- **เวชภัณฑ์มิใช่ยา:** `#ph-supply-all` (localStorage `rxfill_ph_supply_all` ค่าเริ่มต้นเปิด) ดึงทุกรายการที่ไม่ยกเลิก + ดึง lot INVS อัตโนมัติตอนเปิดหน้า · ช่อง "นับได้ (ของจริง)" → ตัด = คงคลัง INVS รวมทุก lot − นับได้ (`phSupplyCut`, หยิบ FEFO) · นับเกิน INVS = ไม่ตัด + เตือน (`.ph-supply-over`) · แก้จำนวนตัดเองได้ · ช่อง lot แสดงทุก lot + คงเหลือ · item `countedQty`, `lotTotalBefore` (นับแล้วไม่ตัด → zero_rows) · ไม่มียอดนับ = ไม่ตัด
+- ตัวกรอง "ยาโครงการ (ตัดตามผู้ป่วย)" / "เวชภัณฑ์ (ตรวจนับ)" · ยาที่เข้ารายการหลังดึง lot แล้ว = ดึง lot เฉพาะตัวที่ขาด (เดิมถือว่าคงคลัง 0)
+- ใบพิมพ์ห้องยา: หัวหมวด "— ตัดตามยอดจ่ายผู้ป่วย" / "— ตรวจนับ ตัดให้ตรงของจริง" · แถวเวชภัณฑ์ ยอดเหลือ = นับได้, Target = คงคลัง INVS ก่อนตัด
+- tests/v644.js
+

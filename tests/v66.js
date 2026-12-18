@@ -23,10 +23,10 @@ const seed=(uid,c)=>fs.writeFileSync(path.join(DIR,'seed.js'),'window.__SEED='+J
   await p.fill('#usage-from','2026-09-01'); await p.fill('#usage-to','2026-09-30');
   await p.click('button:has-text("ดึงยอดใช้จาก HOSxP")'); await p.waitForSelector('text=Zinc tab');
   const body=await p.innerText('body');
-  check('hide: type 5/6 hidden by default', !body.includes('ProjectDrug') && !body.includes('VaccineX'));
+  // v6.44 ยาโครงการ (หมวด 5) แสดงเป็นค่าเริ่มต้น · วัคซีนยังซ่อน
+  check('hide: type 6 hidden by default, type 5 shown (v6.44)', body.includes('ProjectDrug') && !body.includes('VaccineX'));
   await p.click('#ph-hide-type-5'); await p.waitForTimeout(100);
-  check('hide: untick shows type 5', (await p.innerText('body')).includes('ProjectDrug'));
-  await p.click('#ph-hide-type-5');
+  check('hide: tick hides type 5', !(await p.innerText('body')).includes('ProjectDrug'));
   await p.selectOption('select[aria-label="เรียงตาม"]','loc'); await p.waitForTimeout(100);
   const order=await p.$$eval('table.sticky-head tbody tr',trs=>trs.map(t=>t.innerText).map(t=>(t.match(/Zinc tab|Amox cap|Aspirin/)||[''])[0]).filter(Boolean));
   check('sort loc: 7 → 12 → none', JSON.stringify(order)===JSON.stringify(['Amox cap','Zinc tab','Aspirin']), JSON.stringify(order));

@@ -54,11 +54,11 @@
   <div id="root"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.43.0"></script>
+  <script src="shared.js?v=6.44.0"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.43.0';
+      var need = '6.44.0';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -1299,6 +1299,8 @@ ORDER BY d.name`;
         return m;
       });
       const [storedUnmatched] = useState(() => editReq?.unmatched || []);
+      // v6.44 คงคลัง INVS ก่อนตัดของเวชภัณฑ์ที่บันทึกไว้ในใบ (ใช้จนกว่าจะดึง lot ใหม่)
+      const [storedLotTotal] = useState(() => { const m = new Map(); (editReq?.items || []).concat(editReq?.zero_rows || []).forEach(it => { if (it.lotTotalBefore !== undefined && it.lotTotalBefore !== null) m.set(String(it.drugId), toNonNegativeNumber(it.lotTotalBefore)); }); return m; });
 
       // การแก้ไขของผู้ใช้ต่อรายการ: multiplier / onHand / dispenseManual / base / source
       const [rowState, setRowState] = useState(() => {
@@ -1311,7 +1313,8 @@ ORDER BY d.name`;
               multiplier: toNonNegativeNumber(it.hosxpMultiplier, 1) || 1,
               onHand: toNonNegativeNumber(it.onHand),
               dispenseManual: it.followSuggest === false ? toNonNegativeNumber(it.dispenseQty) : null,
-              source: it.source || 'usage', note: it.note || ''
+              source: it.source || 'usage', note: it.note || '',
+              counted: it.countedQty !== undefined && it.countedQty !== null && it.countedQty !== '' ? toNonNegativeNumber(it.countedQty) : null
             });
           });
         }
@@ -1323,8 +1326,12 @@ ORDER BY d.name`;
       const [search, setSearch] = useState('');
       const [sortBy, setSortBy] = useState('name');
       // v6.6 ซ่อนหมวดที่ไม่ต้องเบิก (5 = ยาโครงการฯ, 6 = วัคซีน) — ไม่อยู่ในตาราง/ใบเบิก/ใบพิมพ์ · จำค่าไว้ในเครื่อง
-      const [hideTypes, setHideTypes] = useState(() => { try { const v = JSON.parse(localStorage.getItem('rxfill_ph_hide_types') || 'null'); if (Array.isArray(v)) return v.map(String); } catch (e) { /* storage blocked */ } return ['5', '6']; });
-      const toggleHideType = (t) => setHideTypes(prev => { const next = prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]; try { localStorage.setItem('rxfill_ph_hide_types', JSON.stringify(next)); } catch (e) { /* ignore */ } return next; });
+      // v6.44 ยาโครงการฯ (หมวด 5) อยู่ในใบเป็นค่าเริ่มต้น (ตัดตามยอดจ่ายผู้ป่วย) — คีย์ใหม่ rxfill_ph_hide_types2 ค่าเริ่มต้นซ่อนเฉพาะวัคซีน
+      const [hideTypes, setHideTypes] = useState(() => { try { const v = JSON.parse(localStorage.getItem('rxfill_ph_hide_types2') || 'null'); if (Array.isArray(v)) return v.map(String); } catch (e) { /* storage blocked */ } return ['6']; });
+      const toggleHideType = (t) => setHideTypes(prev => { const next = prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]; try { localStorage.setItem('rxfill_ph_hide_types2', JSON.stringify(next)); } catch (e) { /* ignore */ } return next; });
+      // v6.44 ดึงเวชภัณฑ์มิใช่ยาทุกรายการ (+ lot/คงคลัง INVS) มาให้ตรวจนับ แม้ไม่มียอดใช้
+      const [supplyAll, setSupplyAll] = useState(() => { try { return localStorage.getItem('rxfill_ph_supply_all') !== '0'; } catch (e) { return true; } });
+      const toggleSupplyAll = (v) => { setSupplyAll(v); try { localStorage.setItem('rxfill_ph_supply_all', v ? '1' : '0'); } catch (e) { /* ignore */ } };
       // v6.6 ผู้ลงนาม 4 จุดท้ายใบ — บันทึกไปกับใบ (sign_people)
       const [signers, setSigners] = useState(() => internalSignersFor(editReq || { created_by_name: safeText(ctx.currentUser?.name), created_by_position: safeText(ctx.currentUser?.position) },
         (ctx.reqs.filter(r => r.kind === 'pharmacy' && r.id !== editReq?.id && Array.isArray(r.sign_people)).sort((a, b) => tsToMillis(b.updated_at) - tsToMillis(a.updated_at))[0] || {}).sign_people, ctx.signerDefaults));
@@ -1376,6 +1383,7 @@ ORDER BY d.name`;
         // v6.22 ยา "เบิกทั้งหมด" อยู่ในใบเสมอ (ดึงคงคลังทุก lot ของคลังใหญ่)
         // v6.24 ยาคลังพิเศษ (ไม่เบิก) ต้องอยู่ในรายการเสมอ เพื่อกลับเป็นเบิกปกติได้ (เดิมไม่มียอดใช้จะหายจากตาราง)
         ctx.drugs.forEach(d => { if ((d.pharm_req_mode === 'all' || d.pharm_req_mode === 'exclude') && !isDrugDiscontinuedAll(d)) ids.add(String(d.drug_id)); });
+        if (supplyAll) ctx.drugs.forEach(d => { if (!isDrugDiscontinuedAll(d) && phIsSupplyType(d.type || '1', ctx.drugTypes)) ids.add(String(d.drug_id)); });
         const out = [];
         ids.forEach(id => {
           const st = rowState.get(id) || {};
@@ -1404,22 +1412,31 @@ ORDER BY d.name`;
           // v6.22 โหมดเบิกห้องยา (master_drugs.pharm_req_mode — มีผลเฉพาะห้องยา): normal · all = เบิกคงคลังทุก lot · exclude = คลังพิเศษ ไม่เบิกห้องยา
           const reqMode = drug?.pharm_req_mode === 'all' || drug?.pharm_req_mode === 'exclude' ? drug.pharm_req_mode : 'normal';
           const blocked = String(base.type) === '6' || !!base.isDiscontinued || reqMode === 'exclude';
+          const section = phSectionOf(base.type, ctx.drugTypes);
           const sAsu = storedAsu.get(id);
           const asuStats = asuMode ? (asuSeriesByDrug ? calcAsuStats(asuSeriesByDrug.get(id) || {}, addDaysYmd(asuData.to, -179), asuData.to, multiplier) : (sAsu ? sAsu.stats : null)) : null;
-          const lots = invsLots ? (invsLots[id] || []) : null; // v6.20 ใช้ lot INVS ล่าสุดทั้งสูตร ASU และสูตรเดิม
-          const plan = asuStats ? calcPharmacyPlanV2({ stats: asuStats, onHand, inTransit, item: base, ven: drugVen(drug), lots, minOrderValue }) : null;
-          const sug = plan ? { dailyAvg: plan.dbar, target: plan.S > 0 ? Math.ceil(plan.S / safePackSize(base.packSize) - 1e-9) * safePackSize(base.packSize) : 0, suggested: plan.suggested, skipReason: plan.suggested > 0 ? '' : plan.reason, coverRounds: plan.coverRounds }
+          // v6.20 ใช้ lot INVS ล่าสุดทั้งสูตร ASU และสูตรเดิม · v6.44 ยาที่ยังไม่ได้ดึง lot (เพิ่มเข้ารายการทีหลัง) = ยังไม่รู้ ไม่ใช่ 0
+          const lots = invsLots && Object.prototype.hasOwnProperty.call(invsLots, id) ? (invsLots[id] || []) : null;
+          const projQty = section === 'project' ? Math.ceil(toNonNegativeNumber(usage) - 1e-9) : 0;
+          const plan = asuStats && section === 'usage' ? calcPharmacyPlanV2({ stats: asuStats, onHand, inTransit, item: base, ven: drugVen(drug), lots, minOrderValue }) : null;
+          const sug = section === 'project' ? { dailyAvg: calcDays ? usage / calcDays : 0, target: 0, suggested: projQty, skipReason: '', coverRounds: 0 }
+            : section === 'supply' ? { dailyAvg: calcDays ? usage / calcDays : 0, target: 0, suggested: 0, skipReason: '', coverRounds: 0 }
+            : plan ? { dailyAvg: plan.dbar, target: plan.S > 0 ? Math.ceil(plan.S / safePackSize(base.packSize) - 1e-9) * safePackSize(base.packSize) : 0, suggested: plan.suggested, skipReason: plan.suggested > 0 ? '' : plan.reason, coverRounds: plan.coverRounds }
             : calcPharmacySuggestion({ usage, days: calcDays, coverDays, roundDays, minOrderValue, onHand, inTransit, item: base });
           // v6.27 หน่วยสะดวก (master_drugs.pharm_round_unit หน่วยย่อย) → ปัดยอดแนะนำเป็นทวีคูณที่ใกล้ที่สุด (กึ่งกลางปัดขึ้น) · ปัดลงแล้วไม่พอถึงรอบหน้า = ปัดขึ้น
           const convUnit = toNonNegativeNumber(drug?.pharm_round_unit);
-          const convFrom = !blocked && convUnit > 0 && sug.suggested > 0 && reqMode !== 'all' ? sug.suggested : 0;
+          const convFrom = !blocked && convUnit > 0 && sug.suggested > 0 && reqMode !== 'all' && section === 'usage' ? sug.suggested : 0;
           const convQty = convFrom ? (() => { let r = Math.round(convFrom / convUnit) * convUnit; if (r < convFrom - 1e-9 && toSafeNumber(onHand) + toSafeNumber(inTransit) + r < toNonNegativeNumber(sug.dailyAvg) * toNonNegativeNumber(roundDays) - 1e-9) r += convUnit; return Math.max(convUnit, r); })() : 0;
           const suggested = blocked ? 0 : convFrom ? convQty : sug.suggested;
           const follow = st.dispenseManual === null || st.dispenseManual === undefined;
           // v6.19 คงคลังใหญ่รวมทุก lot (ดึง lot แล้ว หรือคำนวณจากที่บันทึกในใบ) — เบิกจริงห้ามเกินยอดนี้
           const lotTotal = lots ? Math.round(lots.reduce((a, l) => a + toNonNegativeNumber(l.qty), 0) * 1000) / 1000
-            : (sAsu && sAsu.stockAfter !== null && sAsu.stockAfter !== undefined ? Math.round((toNonNegativeNumber(sAsu.stockAfter) + toNonNegativeNumber(sAsu.dispense)) * 1000) / 1000 : null);
-          const rawDispense = follow ? (reqMode === 'all' && !blocked ? (lotTotal ?? 0) : suggested) : toNonNegativeNumber(st.dispenseManual);
+            : (sAsu && sAsu.stockAfter !== null && sAsu.stockAfter !== undefined ? Math.round((toNonNegativeNumber(sAsu.stockAfter) + toNonNegativeNumber(sAsu.dispense)) * 1000) / 1000
+              : storedLotTotal.has(id) ? storedLotTotal.get(id) : null);
+          // v6.44 เวชภัณฑ์: กรอกยอดนับจริง → ตัด = คงคลัง INVS − ยอดนับ (แก้จำนวนตัดเองได้)
+          const counted = section === 'supply' && st.counted !== null && st.counted !== undefined ? toNonNegativeNumber(st.counted) : null;
+          const supplyCut = counted !== null ? phSupplyCut(lotTotal, counted) : null;
+          const rawDispense = follow ? (reqMode === 'all' && !blocked ? (lotTotal ?? 0) : supplyCut && !blocked ? supplyCut.cut : suggested) : toNonNegativeNumber(st.dispenseManual);
           const dispenseCapped = lotTotal !== null && rawDispense > lotTotal + 1e-9;
           const dispense = dispenseCapped ? lotTotal : rawDispense;
           // Lot ที่ต้องหยิบ + เหลือหลังหยิบ (ตามจำนวนเบิกจริง) — ไม่มี lot ใหม่ใช้ของที่บันทึกไว้ถ้าจำนวนเท่าเดิม
@@ -1429,7 +1446,7 @@ ORDER BY d.name`;
           const lotStockAfter = lotTotal !== null ? Math.max(0, Math.round((lotTotal - dispense) * 1000) / 1000) : null;
           // จำนวน lot ที่ยังเหลือหลังหยิบ (นับได้เมื่อดึง lot INVS แล้ว)
           const lotsLeftCount = lots ? (() => { let left = dispense; return lots.filter(l => { const q = toNonNegativeNumber(l.qty); const use = Math.min(q, Math.max(0, left)); left -= use; return q - use > 1e-9; }).length; })() : null;
-          const source = u ? 'usage' : (st.source || (historyIds.has(id) ? 'history' : 'manual'));
+          const source = u ? 'usage' : (st.source || (historyIds.has(id) ? 'history' : section === 'supply' && supplyAll ? 'supply' : 'manual'));
           out.push({
             id, base, drug, multiplier, multiplierChanged: !!drug && Math.abs(multiplier - getHosxpMultiplier(drug)) > 1e-9,
             opdRaw, ipdRaw, usage, icodes: u?.icodes || (drug?.hosxp_code ? String(drug.hosxp_code).split(/[,;\s]+/).filter(Boolean) : []),
@@ -1438,13 +1455,14 @@ ORDER BY d.name`;
             dailyAvg: sug.dailyAvg, target: sug.target, suggested: reqMode === 'all' && !blocked ? (lotTotal ?? 0) : suggested, follow, dispense, blocked, source, reqMode,
             skipReason: blocked ? '' : reqMode === 'all' ? (lotTotal === null ? 'เบิกทั้งหมด — กด "คงคลัง lot INVS ล่าสุด"' : lotTotal <= 0 ? 'เบิกทั้งหมด — คลังใหญ่ไม่มีของ' : '') : sug.skipReason, coverRounds: sug.coverRounds,
             convUnit, convFrom: convFrom && Math.abs(convQty - convFrom) > 1e-9 ? convFrom : 0,
+            section, counted, supplyCut, lots: lots || null,
             asu: asuStats, plan, lotPlan, lotStockAfter, lotTotal, dispenseCapped, lotsLeftCount, lotsLoaded: !!lots, roomLots, lotMeta, lotShort: !!lots && dispense > lots.reduce((a, l) => a + toNonNegativeNumber(l.qty), 0) + 1e-9, ven: drugVen(drug),
             value: internalItemValue({ dispenseQty: dispense, packSize: base.packSize, price: base.price }),
             note: st.note || ''
           });
         });
         return out;
-      }, [rowState, usageByDrug, showHistory, historyIds, ctx.drugById, stockMap, inTransitMap, calcDays, coverDays, roundDays, minOrderValue, asuMode, asuSeriesByDrug, asuData, invsLots, storedAsu, ctx.pharmMeta, ctx.pharmLotsByDrug, from, to, ctx.drugs]);
+      }, [rowState, usageByDrug, showHistory, historyIds, ctx.drugById, stockMap, inTransitMap, calcDays, coverDays, roundDays, minOrderValue, asuMode, asuSeriesByDrug, asuData, invsLots, storedAsu, storedLotTotal, supplyAll, ctx.drugTypes, ctx.pharmMeta, ctx.pharmLotsByDrug, from, to, ctx.drugs]);
       // v6.22 ยาคลังพิเศษ (ไม่เบิกห้องยา) ไม่อยู่ในใบ/ยอดรวม · แสดงในตารางเมื่อเปิด "แสดงคลังพิเศษ" (ไว้เปลี่ยนโหมดกลับ)
       const [showExcluded, setShowExcluded] = useState(false);
       const derived = useMemo(() => derivedAll.filter(r => !hideTypes.includes(String(r.base.type)) && r.reqMode !== 'exclude'), [derivedAll, hideTypes]);
@@ -1459,6 +1477,8 @@ ORDER BY d.name`;
         else if (filter === 'unused') rows = rows.filter(r => r.usage <= 0);
         else if (filter === 'changed') rows = rows.filter(r => !r.follow || r.onHandTouched || r.multiplierChanged);
         else if (filter === 'skip') rows = rows.filter(r => !!r.skipReason);
+        else if (filter === 'project') rows = rows.filter(r => r.section === 'project');
+        else if (filter === 'supply') rows = rows.filter(r => r.section === 'supply');
         if (search.trim()) {
           const n = normalizeForMatch(search);
           const q = search.trim().toLowerCase();
@@ -1478,7 +1498,10 @@ ORDER BY d.name`;
         order: derived.filter(r => r.dispense > 0).length,
         value: derived.reduce((s, r) => s + r.value, 0),
         changed: derived.filter(r => !r.follow || r.onHandTouched || r.multiplierChanged).length,
-        skip: derived.filter(r => !!r.skipReason).length
+        skip: derived.filter(r => !!r.skipReason).length,
+        project: derived.filter(r => r.section === 'project').length,
+        supply: derived.filter(r => r.section === 'supply').length,
+        supplyCounted: derived.filter(r => r.section === 'supply' && r.counted !== null).length
       }), [derived]);
 
       const rowIds = useMemo(() => new Set(derived.map(r => r.id)), [derived]);
@@ -1499,14 +1522,15 @@ ORDER BY d.name`;
             const res = await callInvsBridge('invs_lots', '', { drug_ids: all.slice(i, i + 1000), stock_id: safeText(ctx.dept?.invs_stock_id) });
             Object.assign(lots, res.lots || {});
           }
+          all.forEach(id => { if (!lots[id]) lots[id] = []; }); // v6.44 ยาที่ถามแล้วไม่มี lot = คลังว่าง (แยกจากยาที่ยังไม่ได้ถาม)
           setInvsLots(lots); setLotsAt(new Date()); setLotsErr('');
           ctx.showToast(`คำนวณ ASU 180 วัน: ยอดใช้ ${fmtNum(data.icode_count || 0)} icode · lot INVS ${fmtNum(Object.keys(lots).length)} รายการ`);
         } catch (e) { ctx.showToast('ดึงยอดใช้รายวัน / lot INVS ไม่สำเร็จ: ' + (e?.message || e) + ' (ต้องใช้ Bridge 2.12.0)', 'error'); }
         finally { setBusy(''); }
       };
       // v6.20 ดึงเฉพาะ lot คลังใหญ่ INVS ล่าสุด (เร็ว ไม่ดึงยอดใช้ใหม่) — แก้ใบเดิมแล้วคลังเปลี่ยน (เช่น รับของใหม่) ปรับเบิกจริงได้ทันที
-      const fetchLatestLots = async (silent) => {
-        const all = [...new Set(derivedAll.map(r => r.id))];
+      const fetchLatestLots = async (silent, onlyIds) => {
+        const all = onlyIds && onlyIds.length ? [...new Set(onlyIds)] : [...new Set(derivedAll.map(r => r.id))];
         if (!all.length) return;
         if (!silent) setBusy('lots');
         try {
@@ -1521,7 +1545,17 @@ ORDER BY d.name`;
       // เปิดแก้ใบเดิม → ดึง lot ล่าสุดอัตโนมัติ 1 ครั้ง (ไม่ต้องเริ่มใหม่)
       const autoLotsRef = useRef(false);
       const hasAllMode = useMemo(() => derivedAll.some(r => r.reqMode === 'all'), [derivedAll]);
-      useEffect(() => { if ((editReq || hasAllMode) && !autoLotsRef.current && derivedAll.length) { autoLotsRef.current = true; fetchLatestLots(true); } }, [editReq, hasAllMode, derivedAll.length]);
+      const hasSupply = useMemo(() => derivedAll.some(r => r.section === 'supply'), [derivedAll]);
+      useEffect(() => { if ((editReq || hasAllMode || hasSupply) && !autoLotsRef.current && derivedAll.length) { autoLotsRef.current = true; fetchLatestLots(true); } }, [editReq, hasAllMode, hasSupply, derivedAll.length]);
+      // v6.44 ดึง lot แล้วมียาเข้ารายการเพิ่ม (เช่น ดึงยอดใช้ทีหลัง) → ดึง lot เฉพาะยาที่ยังไม่มี (ครั้งเดียวต่อยา)
+      const lotAskedRef = useRef(new Set());
+      useEffect(() => {
+        if (!invsLots) return;
+        const miss = derivedAll.map(r => r.id).filter(id => !Object.prototype.hasOwnProperty.call(invsLots, id) && !lotAskedRef.current.has(id));
+        if (!miss.length) return;
+        miss.forEach(id => lotAskedRef.current.add(id));
+        fetchLatestLots(true, miss);
+      }, [invsLots, derivedAll]);
       // v6.22 บันทึกโหมดเบิกห้องยาเข้า master_drugs (ห้องยา/แอดมิน) — มีผลเฉพาะใบเบิกห้องยา
       const saveReqMode = async (drugId, mode) => {
         try {
@@ -1600,6 +1634,9 @@ ORDER BY d.name`;
         // v6.22 ยา "เบิกทั้งหมด" ต้องมีคงคลัง lot INVS ล่าสุดก่อนส่ง (ดึงยอดทั้งหมดเข้าใบ)
         const allPending = derived.filter(r => r.reqMode === 'all' && !r.lotsLoaded);
         if (allPending.length) { fetchLatestLots(false); return ctx.showToast(`ยา "เบิกทั้งหมด" ${allPending.length} รายการยังไม่มีคงคลัง lot INVS — กำลังดึง แล้วกดส่งอีกครั้ง`, 'warn'); }
+        // v6.44 เวชภัณฑ์ที่กรอกยอดนับแต่ยังไม่มีคงคลัง INVS คำนวณยอดตัดไม่ได้
+        const countPending = derived.filter(r => r.section === 'supply' && r.counted !== null && r.follow && r.lotTotal === null);
+        if (countPending.length) { fetchLatestLots(false); return ctx.showToast(`เวชภัณฑ์ ${countPending.length} รายการกรอกยอดนับแล้วแต่ยังไม่มีคงคลัง lot INVS — กำลังดึง แล้วกดส่งอีกครั้ง`, 'warn'); }
         const orderRows = derived.filter(r => r.dispense > 0);
         if (!orderRows.length) return ctx.showToast('ยังไม่มีรายการที่จะเบิก', 'error');
         const warn = [];
@@ -1639,13 +1676,15 @@ ORDER BY d.name`;
                 requestQty: r.dispense, dispenseQty: r.dispense, followSuggest: r.follow, source: r.source, note: r.note, skipReason: r.skipReason || '',
                 ...(r.asu ? { asu: r.asu, ven: r.ven, ssDays: r.plan?.ssDays ?? null, asuCoverDays: r.plan?.coverDays ?? null, asuTarget: r.plan ? Math.round(r.plan.S * 1000) / 1000 : null,
                   asuNeed: r.plan ? Math.round(r.plan.need * 1000) / 1000 : null, slowMover: !!r.plan?.slow, clearLot: r.follow ? (r.plan?.clearLot || '') : '', roundUpQty: r.follow ? (r.plan?.roundUp || 0) : 0 } : {}),
-                lotPlan: r.lotPlan || [], lotStockAfter: r.lotStockAfter ?? null
+                lotPlan: r.lotPlan || [], lotStockAfter: r.lotStockAfter ?? null,
+                ph_section: r.section, ...(r.section === 'supply' ? { countedQty: r.counted, lotTotalBefore: r.lotTotal ?? null } : {})
               });
               const items = orderRows.map(toItem);
-              const zeroRows = derived.filter(r => r.dispense <= 0 && (r.usage > 0 || r.onHandTouched || r.source === 'manual')).map(r => ({
+              const zeroRows = derived.filter(r => r.dispense <= 0 && (r.usage > 0 || r.onHandTouched || r.source === 'manual' || r.counted !== null)).map(r => ({
                 drugId: r.id, name: r.base.name, unit: r.base.unit, packSize: r.base.packSize, price: r.base.price, type: r.base.type,
                 opdRaw: r.opdRaw, ipdRaw: r.ipdRaw, hosxpMultiplier: r.multiplier, hosxpCodes: r.icodes, usage: r.usage,
-                onHand: r.onHand, suggestedQty: r.suggested, followSuggest: r.follow, dispenseQty: 0, source: r.source, skipReason: r.skipReason || ''
+                onHand: r.onHand, suggestedQty: r.suggested, followSuggest: r.follow, dispenseQty: 0, source: r.source, skipReason: r.skipReason || '',
+                ph_section: r.section, ...(r.section === 'supply' ? { countedQty: r.counted, lotTotalBefore: r.lotTotal ?? null } : {})
               }));
               const stockOps = derived.filter(r => r.usage > 0 || r.onHandTouched).map(r => ({
                 type: 'set',
@@ -1814,7 +1853,12 @@ ORDER BY d.name`;
               <FilterBtn id="unused" label="ไม่มีการใช้" />
               <FilterBtn id="skip" label="แนะนำข้ามรอบนี้" count={stats.skip} />
               <FilterBtn id="changed" label="แก้ไขเอง" count={stats.changed} />
+              <FilterBtn id="project" label="ยาโครงการ (ตัดตามผู้ป่วย)" count={stats.project} />
+              <FilterBtn id="supply" label="เวชภัณฑ์ (ตรวจนับ)" count={stats.supply} />
               <div className="flex-1"></div>
+              <label className="inline-flex items-center gap-2 text-sm text-slate-600 cursor-pointer" title="ดึงเวชภัณฑ์มิใช่ยาทุกรายการ พร้อม lot และคงคลัง INVS มาให้ตรวจนับ แม้ไม่มียอดใช้">
+                <input type="checkbox" id="ph-supply-all" checked={supplyAll} onChange={e => toggleSupplyAll(e.target.checked)} className="w-4 h-4 accent-teal-600" /> ดึงเวชภัณฑ์ทั้งหมดมาตรวจนับ
+              </label>
               <label className="inline-flex items-center gap-2 text-sm text-slate-600 cursor-pointer">
                 <input type="checkbox" checked={showHistory} onChange={e => setShowHistory(e.target.checked)} className="w-4 h-4 accent-teal-600" /> แสดงยาที่เคยเบิก/มีสต็อก แม้ไม่มีการใช้
               </label>
@@ -1838,6 +1882,13 @@ ORDER BY d.name`;
                 </select>
               </div>
             </div>
+            {filter === 'supply' && <div id="ph-supply-tip" className="px-4 py-2 border-b text-sm bg-emerald-50 text-emerald-900">
+              <b>เวชภัณฑ์ (ตรวจนับ):</b> ดูคงคลัง INVS ทุก lot ในช่องขวา → กรอก <b>"นับได้"</b> ตามของจริงในคลัง → ระบบตัด = คงคลัง INVS − นับได้ เป็นรายการของห้องยา (แก้จำนวนตัดเองได้) · เว้นว่าง = ตรงแล้ว ไม่ตัด · นับแล้ว {fmtNum(stats.supplyCounted)}/{fmtNum(stats.supply)} รายการ
+              {!invsLots && <button onClick={() => fetchLatestLots(false)} disabled={!!busy} className="ml-2 px-2 py-0.5 rounded bg-white border border-emerald-300 font-bold text-emerald-700">ดึงคงคลัง lot INVS</button>}
+            </div>}
+            {filter === 'project' && <div id="ph-project-tip" className="px-4 py-2 border-b text-sm bg-sky-50 text-sky-900">
+              <b>ยาโครงการพิเศษ (หมวด 5):</b> แนะนำเบิก = ยอดจ่ายผู้ป่วยในช่วงยอดใช้ (OPD+IPD จาก HOSxP × ตัวคูณ ปัดขึ้นเป็นหน่วยย่อย) — ไม่คิดเป้า/สำรอง ไม่ปัดแพ็ค · ไม่เกินคงคลัง INVS
+            </div>}
             <div className="px-4 py-2 border-b flex flex-wrap gap-2 text-sm bg-slate-50">
               <button onClick={() => applyAll('suggest')} className="px-3 py-1 rounded-lg bg-white border hover:bg-teal-50 font-bold text-teal-700"><i className="fa-solid fa-wand-magic-sparkles mr-1"></i>ใช้ตามแนะนำทั้งหมด</button>
               <button onClick={() => applyAll('zero')} className="px-3 py-1 rounded-lg bg-white border hover:bg-slate-100 font-bold text-slate-600">ตั้งจำนวนเบิกเป็น 0 ทั้งหมด</button>
@@ -1879,6 +1930,8 @@ ORDER BY d.name`;
                             {r.hosxpUnits && r.hosxpUnits !== r.base.unit && <span className="text-amber-600">HOSxP หน่วย: {r.hosxpUnits}</span>}
                             {asuMode && (isAdmin && r.drug ? <select aria-label={`VEN ${r.base.name}`} value={r.ven} onChange={e => saveVen(r.id, e.target.value)} className={`text-[10px] font-bold rounded border px-0.5 ${r.ven === 'V' ? 'text-red-700 border-red-300' : r.ven === 'E' ? 'text-amber-700 border-amber-300' : 'text-slate-500 border-slate-300'}`}><option value="V">V</option><option value="E">E</option><option value="N">N</option></select>
                               : <span className={`font-bold ${r.ven === 'V' ? 'text-red-600' : r.ven === 'E' ? 'text-amber-600' : 'text-slate-400'}`}>VEN {r.ven}</span>)}
+                            {r.section === 'project' && <span className="text-sky-700 font-bold ph-sec-project">ยาโครงการ · ตัดตามผู้ป่วย</span>}
+                            {r.section === 'supply' && <span className="text-emerald-700 font-bold ph-sec-supply">เวชภัณฑ์ · ตรวจนับ</span>}
                             {r.source === 'manual' && <span className="text-teal-600 font-bold">เพิ่มเอง</span>}
                             {r.source === 'history' && <span>เคยเบิก</span>}
                             {r.blocked && <span className="text-red-500 font-bold">{r.reqMode === 'exclude' ? 'คลังพิเศษ (ไม่เบิกห้องยา)' : String(r.base.type) === '6' ? 'วัคซีน (ไม่ส่ง INVS)' : 'ยกเลิกใช้'}</span>}
@@ -1895,14 +1948,22 @@ ORDER BY d.name`;
                           onCommit={v => patchRow(r.id, { multiplier: v === null || v <= 0 ? getHosxpMultiplier(r.drug) : v })} /></td>
                         <td className="p-2 text-right tnum font-semibold">{r.usage ? fmtNum(r.usage) : '-'}</td>
                         <td className="p-2 text-right tnum" title={r.asu ? `เฉลี่ย 180 วัน ${fmtNum(r.asu.d180, 2)} · 60 วัน ${fmtNum(r.asu.d60, 2)} · σ ${fmtNum(r.asu.sigma, 2)} · วันที่มีการจ่าย ${r.asu.activeDays}${r.asu.adi ? ` · ADI ${r.asu.adi}` : ''}` : ''}>{r.dailyAvg ? fmtNum(r.dailyAvg, r.dailyAvg < 10 ? 2 : 1) : '-'}{r.asu && <div className="text-[10px] text-indigo-500">{r.asu.d60 > r.asu.d180 ? '60 วัน' : '180 วัน'}</div>}</td>
-                        <td className="p-2 text-right whitespace-nowrap">
+                        {r.section === 'supply' ? <td className="p-2 text-right whitespace-nowrap bg-emerald-50/50">
+                          <div className="text-[10px] font-bold text-emerald-700">นับได้ (ของจริง)</div>
+                          <NumCell value={r.counted} touched={r.counted !== null} ariaLabel={`นับได้ ${r.base.name}`} onCommit={v => patchRow(r.id, { counted: v === null ? null : v, dispenseManual: null })} />
+                          {r.counted !== null && pack > 1 && <div className="text-[10px] text-slate-400">= {formatQty(r.counted, pack)} แพ็ค</div>}
+                          {r.supplyCut && r.supplyCut.over > 0 && <div className="text-[10px] font-bold text-amber-700 ph-supply-over">มากกว่า INVS {fmtNum(r.supplyCut.over)} — ตรวจสอบ/คีย์รับเอง</div>}
+                          {r.supplyCut && r.supplyCut.cut === 0 && r.supplyCut.over === 0 && <div className="text-[10px] font-bold text-emerald-700">ตรง INVS</div>}
+                          {r.counted !== null && r.lotTotal === null && <div className="text-[10px] text-amber-700">รอคงคลัง INVS</div>}
+                          {r.counted !== null && <button onClick={() => patchRow(r.id, { counted: null, dispenseManual: null })} className="text-[10px] text-slate-400 hover:text-teal-600 block ml-auto">↺ ล้างยอดนับ</button>}
+                        </td> : <td className="p-2 text-right whitespace-nowrap">
                           <NumCell value={r.onHand} touched={r.onHandTouched} ariaLabel={`เครดิต ${r.base.name}`} onCommit={v => patchRow(r.id, { onHand: v })} />
                           {r.countYmd && !r.onHandTouched && !r.roomLots && <div className="text-[10px] text-emerald-700 whitespace-nowrap" title="ยอดนับรวมการจ่ายก่อนวันนับแล้ว — หักเฉพาะยอดใช้หลังวันนับ">นับ {formatThaiDate(r.countYmd)}{r.usageAfterCount > 0 ? ` · หักใช้หลังนับ ${fmtNum(r.usageAfterCount)}` : ' · ไม่หักยอดใช้'}</div>}
                           {!r.onHandTouched && r.roomLots && <div className="text-[10px] text-teal-700 font-bold" title={r.roomLots.lots.map(l => `${l.lot_no} ${fmtExpShort(l.expiry)} เหลือ ${fmtNum(l.remain)}`).join('\n')}>lot ห้องยา {r.roomLots.lots.filter(l => l.remain > 0).length} lot</div>}
                           {!r.onHandTouched && !r.roomLots && r.lotMeta && <div className="text-[10px] text-amber-700">นับ lot แล้ว — กด "ยอดใช้ 180 วัน"</div>}
                           {!r.onHandTouched && !r.roomLots && !r.lotMeta && r.hasStock && r.usageAfterCount > 0 && <div className="text-[10px] text-slate-400">{fmtNum(r.stockBal)} − {fmtNum(r.usageAfterCount)}</div>}
                           {r.onHandTouched && !editReq && <button onClick={() => patchRow(r.id, { onHand: null })} className="text-[10px] text-slate-400 hover:text-teal-600 block ml-auto">↺ คืนค่า</button>}
-                        </td>
+                        </td>}
                         <td className="p-2 text-right tnum">{r.inTransit ? fmtNum(r.inTransit) : '-'}</td>
                         <td className="p-2 text-right tnum">{r.target ? fmtNum(r.target) : '-'}</td>
                         <td className="p-2 text-right tnum font-bold text-teal-700">{r.suggested ? <QtyWithPack qty={r.suggested} packSize={pack} /> : '-'}
@@ -1929,7 +1990,10 @@ ORDER BY d.name`;
                             ? <div className="whitespace-nowrap" data-lot-left={r.lotStockAfter}>เหลือรวม <b className="text-sm text-indigo-800">{fmtNum(r.lotStockAfter)}</b>{pack > 1 && <span className="text-slate-500"> ({formatQty(r.lotStockAfter, pack)} แพ็ค)</span>}{r.lotsLeftCount !== null && r.lotsLeftCount !== undefined && <span className="text-slate-500"> · {r.lotsLeftCount} lot</span>}<span className="text-slate-400"> / คลัง {fmtNum(r.lotTotal)}</span></div>
                             : r.dispense > 0 ? <span className="text-slate-400">{asuMode ? (r.lotsLoaded ? 'ไม่มี lot ในคลัง INVS' : 'กด "ยอดใช้ 180 วัน + lot INVS"') : '-'}</span> : ''}
                           {r.lotPlan && r.lotPlan.length > 0 && <div className="text-slate-600">{r.lotPlan.map((l, i) => <span key={i} className="whitespace-nowrap mr-2"><b className="font-mono">{l.lot_no || '-'}</b> <span className="text-slate-400">{fmtExpShort(l.expiry)}</span> [{fmtNum(l.qty)}]</span>)}</div>}
-                          {r.lotShort && <div className="text-red-600 font-bold">คลังมีไม่พอจ่าย</div>}</td>
+                          {r.lotShort && <div className="text-red-600 font-bold">คลังมีไม่พอจ่าย</div>}
+                          {/* v6.44 เวชภัณฑ์: แสดงทุก lot ในคลังใหญ่ไว้เทียบของจริง */}
+                          {r.section === 'supply' && r.lots && <div className="mt-1 border-t border-emerald-200 pt-1 text-emerald-900 ph-supply-lots">{r.lots.length ? r.lots.map((l, i) => <div key={i} className="whitespace-nowrap"><b className="font-mono">{l.lot_no || '-'}</b> <span className="text-slate-500">{fmtExpShort(l.expiry)}</span> คงเหลือ {fmtNum(l.qty)}{pack > 1 && <span className="text-slate-400"> ({formatQty(toNonNegativeNumber(l.qty), pack)})</span>}</div>) : <span className="text-slate-400">ไม่มี lot ในคลัง INVS</span>}</div>}
+                          {r.section === 'supply' && !r.lots && r.lotTotal === null && <span className="text-slate-400">ยังไม่ได้ดึงคงคลัง INVS</span>}</td>
                         <td className="p-2 text-right tnum">{r.value ? fmtMoney(r.value) : '-'}</td>
                       </tr>
                     );

@@ -29,7 +29,7 @@ const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","ม�
 const DEFAULT_DRUG_TYPES = { '1': 'ยา', '3': 'สมุนไพร', '6': 'วัคซีน', '25': 'ยาสำหรับโรคเรื้อรัง (NCDs)', '32': 'เวชภัณฑ์ทางการแพทย์' };
 
 const APP_SCHEMA_VERSION = 18;
-const APP_VERSION = '6.43.0';
+const APP_VERSION = '6.44.0';
 // Local INVS Bridge: รันผ่าน XAMPP บนเครื่อง Admin ที่เชื่อมฐาน INVS ได้
 const INVS_BRIDGE_URL = 'http://127.0.0.1/SaweeRefill/invs_api.php';
 const MAX_BATCH_WRITES = 400;
@@ -1645,6 +1645,16 @@ const compareTypeKeys = (a, b) => {
 };
 const loadTypeOrder = () => { try { return db.collection('config').doc('type_order').get().then(function (sn) { setTypeOrder(sn.exists ? (sn.data() || {}).order : []); return RX_TYPE_ORDER; }).catch(function () { return RX_TYPE_ORDER; }); } catch (e) { return Promise.resolve(RX_TYPE_ORDER); } };
 // v6.31 ใบห้องยา: ยอดใช้/ยอดเหลือ เป็นหน่วยย่อยจำนวนเต็ม (ค่าเริ่มต้น) — ยอดใช้ปัดขึ้น ยอดเหลือปัดลง · ปิดได้ (localStorage rxfill_ph_subunit = '0')
+// v6.44 ห้องยา: 3 ส่วนในใบเบิก — usage = ตามยอดใช้ · project = ยาโครงการฯ (หมวด 5) ตัดตามยอดจ่ายผู้ป่วย · supply = เวชภัณฑ์มิใช่ยา (หมวด 32 / ชื่อหมวดมีคำว่า เวชภัณฑ์) ตรวจนับแล้วตัดให้ตรงของจริง
+const PH_SECTION_LABELS = { usage: 'ตามยอดใช้', project: 'ยาโครงการพิเศษ — ตัดตามยอดจ่ายผู้ป่วย', supply: 'เวชภัณฑ์มิใช่ยา — ตัดให้ตรงของจริง' };
+const phIsSupplyType = (type, drugTypes) => { const t = String(type == null ? '' : type); if (t === '32') return true; const nm = String(((drugTypes || DEFAULT_DRUG_TYPES) || {})[t] || ''); return /เวชภัณฑ์/.test(nm); };
+const phSectionOf = (type, drugTypes) => String(type) === '5' ? 'project' : phIsSupplyType(type, drugTypes) ? 'supply' : 'usage';
+// ยอดตัดเวชภัณฑ์ = คงคลัง INVS รวมทุก lot − ยอดนับจริง (ไม่ต่ำกว่า 0) · ของจริงมากกว่า INVS = over (ตัดไม่ได้ ต้องตรวจสอบ/คีย์รับคืนเอง)
+const phSupplyCut = (lotTotal, counted) => {
+  if (counted === null || counted === undefined || counted === '' || lotTotal === null || lotTotal === undefined) return null;
+  const t = toNonNegativeNumber(lotTotal), c = toNonNegativeNumber(counted);
+  return { cut: Math.max(0, Math.round((t - c) * 1000) / 1000), over: Math.max(0, Math.round((c - t) * 1000) / 1000) };
+};
 const phSubUnitPref = () => { try { return localStorage.getItem('rxfill_ph_subunit') !== '0'; } catch (e) { return true; } };
 const setPhSubUnitPref = (on) => { try { localStorage.setItem('rxfill_ph_subunit', on ? '1' : '0'); } catch (e) {} };
 const buildInternalReqFormHtml = (opts) => {
@@ -1706,19 +1716,22 @@ const buildInternalReqFormHtml = (opts) => {
         const usage = subU ? Math.ceil(toNonNegativeNumber(it.usage) / pack - 1e-9) : Math.ceil(toNonNegativeNumber(it.usage) - 1e-9);
         const qU = function (v) { return subU ? String(v) : qty(v, pack); };
         // รายการเพิ่มเอง (เช่น เวชภัณฑ์มิใช่ยา) ไม่มียอดจาก HOSxP — ช่องที่เป็น 0 เว้นว่างไว้เขียนเอง
-        const man = it.source === 'manual';
+        const man = it.source === 'manual' || it.ph_section === 'supply';
         const z = function (v, s) { return man && !(toNonNegativeNumber(v) > 0) ? '' : s; };
         // v6.25 ไม่เบิก (จำนวนจ่าย 0) = แสดง "-" แทน 0 ในช่อง Target / จำนวนจ่าย / มูลค่า
         const none = !(disp > 0);
         const dash = function (v, s) { return none && !(toNonNegativeNumber(v) > 0) ? (man ? '' : '-') : z(v, s); };
-        const tgt = it.targetQty != null ? dash(it.targetQty, qty(toNonNegativeNumber(it.targetQty), pack)) : '-';
+        // v6.44 เวชภัณฑ์ (ตรวจนับ): ช่องยอดเหลือ = ยอดนับจริง · Target = คงคลัง INVS ก่อนตัด
+        const sup = it.ph_section === 'supply';
+        const tgt = sup ? (it.lotTotalBefore != null ? qty(toNonNegativeNumber(it.lotTotalBefore), pack) : '') : it.targetQty != null ? dash(it.targetQty, qty(toNonNegativeNumber(it.targetQty), pack)) : '-';
+        const onHandCell = sup ? (it.countedQty != null && it.countedQty !== '' ? qU(subU ? Math.max(0, Math.floor(toNonNegativeNumber(it.countedQty) / pack + 1e-9)) : Math.round(toNonNegativeNumber(it.countedQty))) : '') : z(onHand, qU(onHand));
         return trOpen(li) +
           '<td class="c">' + n + '</td>' +
           '<td class="name">' + esc(it.name) + (it.admin_added ? ' <span style="font-size:7pt;border:0.5pt solid #555;padding:0 2px">แอดมินเพิ่ม</span>' : '') + '</td>' +
           '<td class="c muted">' + esc(it.unit) + '</td>' +
           '<td class="c">' + pack + '</td>' +
           '<td class="c">' + z(usage, qU(usage)) + '</td>' +
-          '<td class="c">' + z(onHand, qU(onHand)) + '</td>' +
+          '<td class="c">' + onHandCell + '</td>' +
           '<td class="c tgt">' + tgt + '</td>' +
           '<td class="c b blue">' + (blank ? '' : dash(disp, qty(disp, pack))) + '</td>' +
           '<td class="r">' + money(it.price) + '</td>' +
@@ -1741,7 +1754,9 @@ const buildInternalReqFormHtml = (opts) => {
         '<td class="c code">' + esc(drugCodeLabel(it.drugId, oldCodeOf(it.drugId))) + '</td>' +
         '</tr>';
     }).join('');
-    return '<tr class="grp"><td colspan="' + colCount + '"><span>' + esc(types[k] || ('หมวด ' + k)) + '</span><span class="sub">' + (blank ? '' : money(subtotal) + ' บาท') + '</span></td></tr>' + rows;
+    const secOf = isPharmacy ? (list.find(function (it) { return it.ph_section; }) || {}).ph_section : '';
+    const secTxt = secOf === 'project' ? ' — ตัดตามยอดจ่ายผู้ป่วย' : secOf === 'supply' ? ' — ตรวจนับ ตัดให้ตรงของจริง' : '';
+    return '<tr class="grp"><td colspan="' + colCount + '"><span>' + esc(types[k] || ('หมวด ' + k)) + esc(secTxt) + '</span><span class="sub">' + (blank ? '' : money(subtotal) + ' บาท') + '</span></td></tr>' + rows;
   }).join('') +
     // v6.5.2 ห้องยา: เผื่อแถวว่าง 5 แถว ไว้เขียนรายการเพิ่มในกระดาษ
     (isPharmacy ? new Array(5).fill('<tr class="blankrow">' + new Array(colCount).fill('').map(function (_, i) { return i === 6 ? '<td class="tgt"></td>' : '<td></td>'; }).join('') + '</tr>').join('') : '');

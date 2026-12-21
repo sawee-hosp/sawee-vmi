@@ -251,11 +251,11 @@
   <div id="root" class="flex-grow"></div>
 
   <!-- shared utilities: Firebase init, constants, helpers (NO JSX) -->
-  <script src="shared.js?v=6.44.0"></script>
+  <script src="shared.js?v=6.44.1"></script>
   <!-- กันไฟล์ shared.js เก่าค้าง cache: ถ้าเวอร์ชันไม่ตรง แสดงแถบเตือนแทนการพังเงียบ -->
   <script>
     (function () {
-      var need = '6.44.0';
+      var need = '6.44.1';
       var got = (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '(ไม่พบ shared.js)';
       if (got === need) return;
       var show = function () {
@@ -3130,10 +3130,13 @@ const ReturnDrugView = ({ ctx }) => {
           for (const g of groups) { if (n + g.length > 450) { await batch.commit(); batch = db.batch(); n = 0; } g.forEach(f => f(batch)); n += g.length; }
           if (n) await batch.commit();
           const countDocId = `${hospId}-INIT-${cid}`;
-          const cs = await db.collection('vmi_stock_counts').doc(countDocId).get();
-          if (!cs.exists) await db.collection('vmi_stock_counts').doc(countDocId).set({ id: countDocId, kind: 'INITIAL', count_id: cid, hospital_id: String(hospId), hospital_name: hospName, count_date: safeText(countYmd), items: resultItems,
+          // v6.44.1 รพ.สต. อ่านเอกสารที่ยังไม่มีไม่ได้ (rules อ่านจาก resource.data → Missing or insufficient permissions) — อ่านไม่ได้ = ถือว่ายังไม่มี แล้วสร้าง · สร้างซ้ำไม่ได้ (มีแล้ว) = ข้าม
+          const countRef = db.collection('vmi_stock_counts').doc(countDocId);
+          let csKnown = true, csExists = false;
+          try { csExists = (await countRef.get()).exists; } catch (e) { csKnown = false; }
+          if (!csExists) await countRef.set({ id: countDocId, kind: 'INITIAL', count_id: cid, hospital_id: String(hospId), hospital_name: hospName, count_date: safeText(countYmd), items: resultItems,
             item_count: resultItems.length, none_count: resultItems.filter(x => x.none).length, diff_count: 0, no_lot_count: 0, failed: 0, total_value: value,
-            counted_by_uid: ctx.currentUser.uid, counted_by_name: safeText(ctx.currentUser.name), created_at: ts(), updated_at: ts() });
+            counted_by_uid: ctx.currentUser.uid, counted_by_name: safeText(ctx.currentUser.name), created_at: ts(), updated_at: ts() }).catch(e => { if (csKnown) throw e; console.warn('[initial count] vmi_stock_counts มีอยู่แล้ว (บันทึกครั้งก่อน)', e?.message || e); });
           await ref.update({ status: 'Completed', completed_at: ts(), completed_by_uid: ctx.currentUser.uid, completed_by_name: safeText(ctx.currentUser.name), count_ymd: safeText(countYmd),
             summary: { drugs: resultItems.length, none: resultItems.filter(x => x.none).length, lots: lotCount, value: Math.round(value * 100) / 100 }, updated_at: ts() });
           await db.collection('audit_logs').add(buildAuditPayload(ctx.currentUser, 'INITIAL_COUNT_COMPLETE', 'vmi_initial_counts', String(hospId), { hospital_id: String(hospId), count_id: cid, count_ymd: countYmd, drugs: resultItems.length, lots: lotCount, value: Math.round(value) })).catch(() => {});

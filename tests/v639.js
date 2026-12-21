@@ -84,6 +84,8 @@ const confirmDialog=async(p,text)=>{ await p.waitForTimeout(300); await p.locato
     check('EXP เก็บเป็น YYYYMMDD',doc.items.D1.lots[0].expiry==='20271231'&&doc.items.D1.lots[1].expiry==='20280630',JSON.stringify(doc.items.D1.lots));
     check('ปุ่มยืนยันกดได้เมื่อครบ',!(await p.isDisabled('#init-count-apply')));
     await p.fill('#init-count-ymd','2026-12-21');
+    // v6.44.1 จำลอง rules จริง: รพ.สต. อ่าน vmi_stock_counts ที่ยังไม่มีไม่ได้ (Missing or insufficient permissions)
+    await p.evaluate(()=>{ const oc=db.collection.bind(db); db.collection=function(n){ const c=oc(n); if(n!=='vmi_stock_counts') return c; const od=c.doc.bind(c); c.doc=function(id){ const r=od(id); r.get=()=>Promise.reject(new Error('Missing or insufficient permissions.')); return r; }; return c; }; });
     await p.click('#init-count-apply'); await confirmDialog(p,'ยืนยันนับเสร็จ'); await p.waitForTimeout(2000);
     const st=await p.evaluate(()=>({doc:window.__STORE.vmi_initial_counts.get('H1'),lots:[...window.__STORE.vmi_virtual_lots.entries()],ex:Object.fromEntries([...window.__STORE.current_excess.entries()].map(([k,v])=>[k,v.excess_balance])),
       counts:[...window.__STORE.vmi_stock_counts.values()],ev:[...window.__STORE.vmi_stock_events.values()],audit:[...window.__STORE.audit_logs.values()].map(a=>a.action)}));
